@@ -55,7 +55,7 @@ def main() -> None:
         format="ICO",
         sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
     )
-    print(f"已生成图标: {out_path}")
+    print(f"Generated icon: {out_path}")
 
 
 if __name__ == "__main__":
