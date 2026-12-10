@@ -60,14 +60,16 @@ jobs:
             throw "Inno Setup ISCC.exe not found"
           }
           & $iscc installer\ForinPrint.iss
+          New-Item -ItemType Directory -Force -Path "windows-dist" | Out-Null
+          Copy-Item "installer\Output\ForinPrint_Setup_*.exe" "windows-dist\" -Force
+          Move-Item "ForinPrint_Windows_Portable.zip" "windows-dist\" -Force
+          Get-ChildItem "windows-dist"
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ForinPrint-Windows
-          path: |
-            installer/Output/ForinPrint_Setup_*.exe
-            ForinPrint_Windows_Portable.zip
+          path: windows-dist/*
 
   build-android:
     name: Build Android App (.apk)
