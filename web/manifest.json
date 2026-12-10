@@ -1,0 +1,17 @@
+{
+  "name": "ForinPrint 跨平台打印",
+  "short_name": "ForinPrint",
+  "description": "账号绑定免扫码的跨平台远程与本机打印助手（支持图片与文档打印、四边独立边距调节）",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f3f6fb",
+  "theme_color": "#2563eb",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

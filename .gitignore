@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Build & Packaging
+build/
+dist/
+installer/Output/
+installer/*.ico
+
+# Runtime Data
+/data/
+/cloud_server/data/
+
+# Android
+android/.gradle/
+android/.idea/
+android/local.properties
+android/build/
+android/app/build/
+
+# OS
+.DS_Store
+Thumbs.db

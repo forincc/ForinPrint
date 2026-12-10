@@ -1,0 +1,128 @@
+name: Build ForinPrint Installers (Windows EXE & Android APK)
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows Desktop & Installer (.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies & PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Generate Windows app icon
+        run: python installer/make_icon.py
+
+      - name: Build ForinPrint.exe with PyInstaller
+        run: pyinstaller --noconfirm --clean ForinPrint.spec
+
+      - name: Package Portable ZIP
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist\ForinPrint\*" -DestinationPath "ForinPrint_Windows_Portable.zip" -Force
+
+      - name: Build Windows Setup Installer (.exe) with Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+          if (-not $iscc) {
+            choco install innosetup -y
+            $iscc = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+
+          if (-not $iscc) {
+            throw "Inno Setup ISCC.exe not found"
+          }
+          & $iscc installer\ForinPrint.iss
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ForinPrint-Windows
+          path: |
+            installer/Output/ForinPrint_Setup_*.exe
+            ForinPrint_Windows_Portable.zip
+
+  build-android:
+    name: Build Android App (.apk)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Build Android APK
+        working-directory: android
+        run: gradle assembleDebug --no-daemon
+
+      - name: Rename APK for distribution
+        run: |
+          mkdir -p android-dist
+          cp android/app/build/outputs/apk/debug/app-debug.apk android-dist/ForinPrint-2.0.0.apk
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ForinPrint-Android
+          path: android-dist/ForinPrint-2.0.0.apk
+
+  publish-release:
+    name: Publish Release Assets
+    needs: [build-windows, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List built files
+        run: ls -lh release-assets
+
+      - name: Create or update GitHub Release (latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: ForinPrint 最新安装包 (Windows EXE & Android APK)
+          body: |
+            自动构建产物：
+            - `ForinPrint_Setup_2.0.0.exe`：Windows 图形客户端安装程序（含本机打印、账号绑定、开机自启与防火墙放行）
+            - `ForinPrint_Windows_Portable.zip`：Windows 绿色免安装版
+            - `ForinPrint-2.0.0.apk`：Android 原生手机客户端（支持账号免扫码连接、最近文档、相册与图片文件夹、上下左右独立边距）
+          files: release-assets/*
+          make_latest: true
