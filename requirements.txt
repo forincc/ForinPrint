@@ -3,7 +3,7 @@ uvicorn[standard]>=0.32.0; platform_machine != "armv7l" and platform_machine != 
 uvicorn>=0.32.0; platform_machine == "armv7l" or platform_machine == "armv6l"
 python-multipart>=0.0.12
 PyMuPDF>=1.24.10; platform_machine != "armv7l" and platform_machine != "armv6l"
-Pillow>=10.0.0
+Pillow>=9.0.0
 qrcode>=8.0
 certifi>=2024.0.0
 pywin32>=308; sys_platform == "win32"

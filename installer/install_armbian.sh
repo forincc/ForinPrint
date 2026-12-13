@@ -56,9 +56,9 @@ if [ ! -d ".venv" ]; then
 fi
 
 PIP_MIRROR="https://pypi.tuna.tsinghua.edu.cn/simple"
-if ! .venv/bin/pip install --no-cache-dir -i "${PIP_MIRROR}" -r requirements.txt; then
+if ! .venv/bin/pip install --no-cache-dir --prefer-binary -i "${PIP_MIRROR}" -r requirements.txt; then
   echo "[提示] 清华源安装受限，回退官方 PyPI 源..."
-  .venv/bin/pip install --no-cache-dir -r requirements.txt
+  .venv/bin/pip install --no-cache-dir --prefer-binary -r requirements.txt
 fi
 
 echo "[3/5] 准备 Cloudflare 公网穿透组件 (cloudflared)..."
