@@ -674,13 +674,14 @@ async def api_print_file(
 
     if file is not None:
         max_bytes = int(cfg.get("max_upload_mb", 50)) * 1024 * 1024
-        orig_name = Path(file.filename or "document.pdf").name
-        ext = Path(orig_name).suffix.lower()
+        raw_upload_name = Path(file.filename or "document.pdf").name
+        ext = Path(raw_upload_name).suffix.lower()
         if ext not in ALL_SUPPORTED_EXTS:
             raise HTTPException(status_code=400, detail=f"不支持的文件格式: {ext}")
         fid = uuid.uuid4().hex[:14]
         saved_path = UPLOAD_DIR / f"{fid}{ext}"
         await _stream_save_upload(file, saved_path, max_bytes)
+        orig_name = (filename or "").strip() or raw_upload_name
     elif saved_name:
         safe = Path(saved_name).name
         saved_path = UPLOAD_DIR / safe
@@ -707,7 +708,7 @@ async def api_print_file(
         source=source,
         output_file=output_file.strip() or None,
     )
-    return {"ok": True, "job": job}
+    return {"ok": True, "job": job, "saved_name": saved_path.name}
 
 
 @app.post("/api/preview/text", dependencies=[Depends(verify_auth)])
@@ -758,7 +759,7 @@ def api_print_text(payload: TextPrintPayload):
         source="web_note",
         output_file=(payload.output_file or "").strip() or None,
     )
-    return {"ok": True, "job": job}
+    return {"ok": True, "job": job, "saved_name": saved_path.name}
 
 
 @app.get("/api/jobs", dependencies=[Depends(verify_auth)])

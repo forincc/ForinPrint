@@ -1,9 +1,17 @@
 (() => {
+  const LOCAL_PREVIEW_MIN_BYTES = 1.5 * 1024 * 1024;
+  const LOCAL_PDF_MIN_PAGES = 3;
+  const scriptLoadCache = new Map();
+
   const state = {
     printers: [],
     defaultPrinter: '',
     uploadedFile: null,
+    localFile: null,
     localPreviewUrl: null,
+    localPdfDoc: null,
+    localPdfPageCache: new Map(),
+    localPdfRenderSeq: 0,
     previewPage: 0,
     prefetchedPreviews: new Set(),
     isUploading: false,
@@ -759,11 +767,160 @@
     return /\.(jpe?g|png|webp|bmp|gif)$/.test(name);
   }
 
+  function isPdfFile(file) {
+    if (!file) return false;
+    const name = (file.name || '').toLowerCase();
+    return name.endsWith('.pdf') || file.type === 'application/pdf';
+  }
+
   function revokeLocalPreviewUrl() {
     if (state.localPreviewUrl) {
       URL.revokeObjectURL(state.localPreviewUrl);
       state.localPreviewUrl = null;
     }
+  }
+
+  function cleanupLocalPdf() {
+    state.localPdfRenderSeq += 1;
+    state.localPdfPageCache.forEach((url) => {
+      if (url && url.startsWith('blob:')) URL.revokeObjectURL(url);
+    });
+    state.localPdfPageCache.clear();
+    if (state.localPdfDoc) {
+      try { state.localPdfDoc.destroy(); } catch (_) {}
+      state.localPdfDoc = null;
+    }
+  }
+
+  function cleanupAllLocalPreviewState() {
+    revokeLocalPreviewUrl();
+    cleanupLocalPdf();
+    state.localFile = null;
+    state.prefetchedPreviews.clear();
+  }
+
+  function loadScriptOnce(src) {
+    if (scriptLoadCache.has(src)) {
+      return scriptLoadCache.get(src);
+    }
+    const p = new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = src;
+      s.async = true;
+      s.onload = () => resolve();
+      s.onerror = () => {
+        scriptLoadCache.delete(src);
+        reject(new Error(`加载本地引擎失败: ${src}`));
+      };
+      document.head.appendChild(s);
+    });
+    scriptLoadCache.set(src, p);
+    return p;
+  }
+
+  async function ensurePdfJs() {
+    if (!window.pdfjsLib) {
+      await loadScriptOnce('/static/vendor/pdf.min.js');
+    }
+    if (!window.pdfjsLib) {
+      throw new Error('PDF 预览引擎初始化失败');
+    }
+    window.pdfjsLib.GlobalWorkerOptions.workerSrc = '/static/vendor/pdf.worker.min.js';
+    return window.pdfjsLib;
+  }
+
+  async function ensurePdfLib() {
+    if (!window.PDFLib) {
+      await loadScriptOnce('/static/vendor/pdf-lib.min.js');
+    }
+    if (!window.PDFLib) {
+      throw new Error('PDF 裁切引擎初始化失败');
+    }
+    return window.PDFLib;
+  }
+
+  function parsePageRangeLocal(pageRange, totalPages) {
+    const spec = String(pageRange || '').trim();
+    if (!spec || spec.toLowerCase() === 'all' || spec === '全部') {
+      return Array.from({ length: totalPages }, (_, i) => i);
+    }
+    const indices = [];
+    const seen = new Set();
+    const parts = spec.replace(/，/g, ',').replace(/\s+/g, '').split(',');
+    for (const part of parts) {
+      if (!part) continue;
+      if (part.includes('-')) {
+        const [aRaw, bRaw] = part.split('-', 2);
+        let start = aRaw ? parseInt(aRaw, 10) : 1;
+        let end = bRaw ? parseInt(bRaw, 10) : totalPages;
+        if (!Number.isFinite(start) || !Number.isFinite(end)) {
+          throw new Error(`无效的页码范围: ${part}`);
+        }
+        if (start > end) [start, end] = [end, start];
+        for (let p = Math.max(1, start); p <= Math.min(totalPages, end); p += 1) {
+          if (!seen.has(p - 1)) {
+            seen.add(p - 1);
+            indices.push(p - 1);
+          }
+        }
+      } else {
+        const p = parseInt(part, 10);
+        if (!Number.isFinite(p)) {
+          throw new Error(`无效的页码: ${part}`);
+        }
+        if (p >= 1 && p <= totalPages && !seen.has(p - 1)) {
+          seen.add(p - 1);
+          indices.push(p - 1);
+        }
+      }
+    }
+    if (indices.length === 0) {
+      throw new Error(`页码范围 "${pageRange}" 超出总页数 ${totalPages}`);
+    }
+    return indices;
+  }
+
+  async function renderLocalPdfPageToUrl(pdfDoc, pageIndex) {
+    if (state.localPdfPageCache.has(pageIndex)) {
+      return state.localPdfPageCache.get(pageIndex);
+    }
+    const page = await pdfDoc.getPage(pageIndex + 1);
+    const baseVp = page.getViewport({ scale: 1.0 });
+    const targetMaxPx = 920;
+    const scale = Math.min(2.0, Math.max(0.6, targetMaxPx / Math.max(baseVp.width, baseVp.height)));
+    const viewport = page.getViewport({ scale });
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(viewport.width));
+    canvas.height = Math.max(1, Math.round(viewport.height));
+    const ctx = canvas.getContext('2d', { alpha: false });
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    await page.render({ canvasContext: ctx, viewport }).promise;
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.84));
+    const url = blob ? URL.createObjectURL(blob) : canvas.toDataURL('image/jpeg', 0.84);
+
+    // 限制缓存上限避免移动端内存过高
+    if (state.localPdfPageCache.size >= 16) {
+      const oldestKey = state.localPdfPageCache.keys().next().value;
+      const oldestUrl = state.localPdfPageCache.get(oldestKey);
+      if (oldestUrl && oldestUrl.startsWith('blob:')) URL.revokeObjectURL(oldestUrl);
+      state.localPdfPageCache.delete(oldestKey);
+    }
+    state.localPdfPageCache.set(pageIndex, url);
+    return url;
+  }
+
+  async function extractPdfPagesLocal(file, indices) {
+    const PDFLib = await ensurePdfLib();
+    const rawBytes = await file.arrayBuffer();
+    const srcDoc = await PDFLib.PDFDocument.load(rawBytes, { ignoreEncryption: true });
+    const outDoc = await PDFLib.PDFDocument.create();
+    const copied = await outDoc.copyPages(srcDoc, indices);
+    copied.forEach((p) => outDoc.addPage(p));
+    const outBytes = await outDoc.save();
+    return new File([outBytes], file.name, { type: 'application/pdf', lastModified: file.lastModified });
   }
 
   async function optimizeImageForUpload(file) {
@@ -840,14 +997,14 @@
     }
   }
 
-  function uploadFileWithProgress(formData, onProgress) {
+  function postFormWithProgress(url, formData, onProgress) {
     return new Promise((resolve, reject) => {
       if (state.uploadXhr) {
         try { state.uploadXhr.abort(); } catch (_) {}
       }
       const xhr = new XMLHttpRequest();
       state.uploadXhr = xhr;
-      xhr.open('POST', '/api/upload', true);
+      xhr.open('POST', url, true);
       xhr.responseType = 'json';
 
       xhr.upload.onprogress = (ev) => {
@@ -893,7 +1050,20 @@
   }
 
   function prefetchNeighborPages(info, currentPage) {
-    if (!info || !info.saved_name || !info.total_pages || info.total_pages <= 1) return;
+    if (!info || !info.total_pages || info.total_pages <= 1) return;
+    if (info.mode === 'local-pdf' && state.localPdfDoc) {
+      const nextP = currentPage + 1;
+      if (nextP < info.total_pages && !state.localPdfPageCache.has(nextP)) {
+        const docRef = state.localPdfDoc;
+        setTimeout(() => {
+          if (state.localPdfDoc === docRef) {
+            renderLocalPdfPageToUrl(docRef, nextP).catch(() => {});
+          }
+        }, 60);
+      }
+      return;
+    }
+    if (!info.saved_name) return;
     if (info.type === 'image' && info.total_pages <= 1) return;
     const candidates = [currentPage + 1, currentPage + 2, currentPage - 1].filter(
       (p) => p >= 0 && p < info.total_pages
@@ -908,16 +1078,114 @@
     });
   }
 
+  async function uploadWholeFileToServer(file, isInstantImage, statusText) {
+    const uploadFile = isInstantImage ? await optimizeImageForUpload(file) : file;
+    const fd = new FormData();
+    fd.append('file', uploadFile, uploadFile.name);
+
+    const info = await postFormWithProgress('/api/upload', fd, (pct) => {
+      if (pct < 100) {
+        statusText.textContent = `正在上传 ${file.name} (${pct}%)...`;
+      } else {
+        statusText.textContent = `正在解析文档与生成预览...`;
+      }
+    });
+
+    state.uploadedFile = info;
+    state.uploadedFile.filename = file.name;
+    state.previewPage = 0;
+
+    dropZone.classList.add('hidden');
+    $('#file-preview-box').classList.remove('hidden');
+    $('#btn-clear-file').classList.remove('hidden');
+    $('#preview-filename').textContent = file.name;
+    const pageDesc = info.total_pages > 0 ? ` · 共 ${info.total_pages} 页` : ' · 打印时自动转换';
+    $('#preview-fileinfo').textContent = `${formatBytes(info.size)}${pageDesc}`;
+    $('#btn-submit-file').disabled = false;
+
+    setUniformMargins(info.type === 'image' ? 10 : 0);
+    renderPreviewPage();
+  }
+
   async function handleFileSelected(file) {
     const overlay = $('#upload-status-overlay');
     const statusText = $('#upload-status-text');
-    state.isUploading = true;
-    state.prefetchedPreviews.clear();
-    revokeLocalPreviewUrl();
+    cleanupAllLocalPreviewState();
+    state.uploadedFile = null;
+    state.previewPage = 0;
 
     const isInstantImage = isBrowserPreviewableImage(file);
+    const isPdf = isPdfFile(file);
+
+    // 1. 大图片（> 1.5MB）：0ms 纯本地预览，延迟到点「立即打印」时再按最终 DPI 压缩发送
+    if (isInstantImage && file.size > LOCAL_PREVIEW_MIN_BYTES) {
+      const localUrl = URL.createObjectURL(file);
+      state.localPreviewUrl = localUrl;
+      state.localFile = file;
+      state.uploadedFile = {
+        mode: 'local-image',
+        filename: file.name,
+        size: file.size,
+        type: 'image',
+        total_pages: 1,
+        previewable: true,
+      };
+      dropZone.classList.add('hidden');
+      $('#file-preview-box').classList.remove('hidden');
+      $('#btn-clear-file').classList.remove('hidden');
+      $('#preview-filename').textContent = file.name;
+      $('#preview-fileinfo').textContent = `${formatBytes(file.size)} · 本地预览（打印时发送）`;
+      $('#btn-submit-file').disabled = false;
+      setUniformMargins(10);
+      renderPreviewPage();
+      fileInput.value = '';
+      return;
+    }
+
+    // 2. 大 PDF（> 1.5MB）：先在浏览器本地读取页数；若页数 >= 3 则纯本地预览、打印时按页码裁切上传；若 <= 2 页则直接整文件上传
+    if (isPdf && file.size > LOCAL_PREVIEW_MIN_BYTES) {
+      statusText.textContent = `正在本地加载预览 ${file.name}...`;
+      overlay.classList.remove('hidden');
+      try {
+        const pdfjsLib = await ensurePdfJs();
+        const rawBytes = await file.arrayBuffer();
+        const pdfDoc = await pdfjsLib.getDocument({ data: rawBytes }).promise;
+        const numPages = pdfDoc.numPages || 0;
+
+        if (numPages >= LOCAL_PDF_MIN_PAGES) {
+          state.localPdfDoc = pdfDoc;
+          state.localFile = file;
+          state.uploadedFile = {
+            mode: 'local-pdf',
+            filename: file.name,
+            size: file.size,
+            type: 'pdf',
+            total_pages: numPages,
+            previewable: true,
+          };
+          dropZone.classList.add('hidden');
+          $('#file-preview-box').classList.remove('hidden');
+          $('#btn-clear-file').classList.remove('hidden');
+          $('#preview-filename').textContent = file.name;
+          $('#preview-fileinfo').textContent = `${formatBytes(file.size)} · 共 ${numPages} 页 · 本地预览（打印时发送）`;
+          $('#btn-submit-file').disabled = false;
+          setUniformMargins(0);
+          await renderPreviewPage();
+          overlay.classList.add('hidden');
+          fileInput.value = '';
+          return;
+        }
+        // 页数 <= 2 页：释放本地实例，直接走整文件上传
+        try { pdfDoc.destroy(); } catch (_) {}
+      } catch (_) {
+        // 加密或特殊 PDF 无法本地解析时，静默回退到服务端整文件上传解析
+        cleanupLocalPdf();
+      }
+    }
+
+    // 3. 小文件（≤ 1.5MB）、少页 PDF（≤ 2 页）、Office / TXT / TIFF：整文件上传到服务端
+    state.isUploading = true;
     if (isInstantImage) {
-      // 本地图片 0ms 瞬时直出预览，无需等待上传与服务端回传
       const localUrl = URL.createObjectURL(file);
       state.localPreviewUrl = localUrl;
       dropZone.classList.add('hidden');
@@ -934,42 +1202,14 @@
       $('#btn-submit-file').disabled = true;
     }
 
-    statusText.textContent = isInstantImage && file.size >= 1.5 * 1024 * 1024
-      ? `正在极速优化图片 ${file.name}...`
-      : `正在上传 ${file.name}...`;
+    statusText.textContent = `正在上传 ${file.name}...`;
     overlay.classList.remove('hidden');
 
     try {
-      const uploadFile = isInstantImage ? await optimizeImageForUpload(file) : file;
-      const fd = new FormData();
-      fd.append('file', uploadFile, uploadFile.name);
-
-      const info = await uploadFileWithProgress(fd, (pct) => {
-        if (pct < 100) {
-          statusText.textContent = `正在上传 ${file.name} (${pct}%)...`;
-        } else {
-          statusText.textContent = `正在解析文档与生成预览...`;
-        }
-      });
-
-      state.uploadedFile = info;
-      state.uploadedFile.filename = file.name;
-      state.previewPage = 0;
-
-      dropZone.classList.add('hidden');
-      $('#file-preview-box').classList.remove('hidden');
-      $('#btn-clear-file').classList.remove('hidden');
-      $('#preview-filename').textContent = file.name;
-      const pageDesc = info.total_pages > 0 ? ` · 共 ${info.total_pages} 页` : ' · 打印时自动转换';
-      $('#preview-fileinfo').textContent = `${formatBytes(info.size)}${pageDesc}`;
-      $('#btn-submit-file').disabled = false;
-
-      // 图片默认 10mm 边距，文档（PDF/Office/TXT）默认无边距 (0mm)
-      setUniformMargins(info.type === 'image' ? 10 : 0);
-      renderPreviewPage();
+      await uploadWholeFileToServer(file, isInstantImage, statusText);
     } catch (err) {
       if (isInstantImage && !state.uploadedFile) {
-        revokeLocalPreviewUrl();
+        cleanupAllLocalPreviewState();
         $('#file-preview-box').classList.add('hidden');
         $('#btn-clear-file').classList.add('hidden');
         dropZone.classList.remove('hidden');
@@ -984,7 +1224,7 @@
     }
   }
 
-  function renderPreviewPage() {
+  async function renderPreviewPage() {
     const info = state.uploadedFile;
     if (!info) return;
     const imgEl = $('#preview-img');
@@ -1004,26 +1244,45 @@
     holder.classList.add('hidden');
     imgEl.classList.remove('hidden');
 
+    if (info.total_pages > 1) {
+      pager.classList.remove('hidden');
+      $('#preview-page-label').textContent = `第 ${state.previewPage + 1} / ${info.total_pages} 页`;
+      $('#btn-prev-page').disabled = state.previewPage <= 0;
+      $('#btn-next-page').disabled = state.previewPage >= info.total_pages - 1;
+    } else {
+      pager.classList.add('hidden');
+    }
+
+    if (info.mode === 'local-pdf' && state.localPdfDoc) {
+      const seq = ++state.localPdfRenderSeq;
+      const targetPage = state.previewPage;
+      const docRef = state.localPdfDoc;
+      try {
+        const url = await renderLocalPdfPageToUrl(docRef, targetPage);
+        if (seq !== state.localPdfRenderSeq || state.localPdfDoc !== docRef) return;
+        imgEl.src = url;
+        prefetchNeighborPages(info, targetPage);
+      } catch (_) {
+        if (seq !== state.localPdfRenderSeq) return;
+        holder.textContent = '当前页本地渲染失败，仍可直接提交打印';
+        holder.classList.remove('hidden');
+        imgEl.classList.add('hidden');
+      }
+      return;
+    }
+
     if (info.type === 'image' && info.total_pages <= 1 && state.localPreviewUrl) {
-      // 单页普通图片直接使用本地 ObjectURL，零额外网络请求
       if (imgEl.src !== state.localPreviewUrl) {
         imgEl.src = state.localPreviewUrl;
       }
     } else if (state.previewPage === 0 && info.first_preview) {
-      // 首屏使用上传接口内联返回的预览图，零二次 HTTP 往返
       imgEl.src = info.first_preview;
     } else {
       imgEl.src = getServerPreviewUrl(info.saved_name, state.previewPage);
     }
 
     if (info.total_pages > 1) {
-      pager.classList.remove('hidden');
-      $('#preview-page-label').textContent = `第 ${state.previewPage + 1} / ${info.total_pages} 页`;
-      $('#btn-prev-page').disabled = state.previewPage <= 0;
-      $('#btn-next-page').disabled = state.previewPage >= info.total_pages - 1;
       prefetchNeighborPages(info, state.previewPage);
-    } else {
-      pager.classList.add('hidden');
     }
   }
 
@@ -1044,8 +1303,7 @@
     if (state.uploadXhr) {
       try { state.uploadXhr.abort(); } catch (_) {}
     }
-    revokeLocalPreviewUrl();
-    state.prefetchedPreviews.clear();
+    cleanupAllLocalPreviewState();
     state.uploadedFile = null;
     $('#file-preview-box').classList.add('hidden');
     $('#btn-clear-file').classList.add('hidden');
@@ -1066,22 +1324,79 @@
   $('#file-print-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const btn = $('#btn-submit-file');
-    if (!state.uploadedFile) {
+    const info = state.uploadedFile;
+    if (!info) {
       toast('请先选择文件', 'error', btn);
       return;
     }
+
+    const overlay = $('#upload-status-overlay');
+    const statusText = $('#upload-status-text');
     btn.disabled = true;
     const origText = btn.textContent;
-    btn.textContent = '正在提交任务...';
+    btn.textContent = '正在准备打印...';
 
     try {
       const m = getMargins();
+      const rawPageRange = $('#file-pages').value.trim();
       const fd = new FormData();
-      fd.append('saved_name', state.uploadedFile.saved_name);
-      fd.append('filename', state.uploadedFile.filename);
+      let displayFilename = info.filename;
+      let effectivePageRange = rawPageRange;
+      let needUploadNow = false;
+      let uploadedWholeOriginal = false;
+
+      if (info.mode === 'local-pdf' && state.localFile) {
+        const indices = parsePageRangeLocal(rawPageRange, info.total_pages);
+        const isSubset = indices.length < info.total_pages;
+
+        if (!isSubset && info.saved_name) {
+          // 之前已整份上传过，直接复用
+          fd.append('saved_name', info.saved_name);
+        } else {
+          needUploadNow = true;
+          let fileToSend = state.localFile;
+
+          if (isSubset) {
+            btn.textContent = '正在裁切选中页...';
+            statusText.textContent = `正在本地裁切选中的 ${indices.length} 页...`;
+            overlay.classList.remove('hidden');
+            try {
+              fileToSend = await extractPdfPagesLocal(state.localFile, indices);
+              effectivePageRange = '';
+              displayFilename = `${info.filename} (第${rawPageRange}页)`;
+            } catch (_) {
+              // 加密或特殊 PDF 无法本地裁切时自动回退上传原文件并由服务端按页码打印
+              fileToSend = state.localFile;
+              effectivePageRange = rawPageRange;
+              uploadedWholeOriginal = true;
+            }
+          } else {
+            uploadedWholeOriginal = true;
+          }
+
+          fd.append('file', fileToSend, fileToSend.name);
+        }
+      } else if (info.mode === 'local-image' && state.localFile) {
+        const curDpi = $('#file-dpi').value;
+        if (info.saved_name && info.saved_dpi === curDpi) {
+          fd.append('saved_name', info.saved_name);
+        } else {
+          needUploadNow = true;
+          btn.textContent = '正在优化图片...';
+          statusText.textContent = `正在优化并发送 ${info.filename}...`;
+          overlay.classList.remove('hidden');
+          const imgToSend = await optimizeImageForUpload(state.localFile);
+          fd.append('file', imgToSend, imgToSend.name);
+          uploadedWholeOriginal = true;
+        }
+      } else {
+        fd.append('saved_name', info.saved_name);
+      }
+
+      fd.append('filename', displayFilename);
       fd.append('printer', $('#file-printer').value);
       fd.append('copies', $('#file-copies').value);
-      fd.append('page_range', $('#file-pages').value.trim());
+      fd.append('page_range', effectivePageRange);
       fd.append('orientation', $('#file-orientation').value);
       fd.append('fit_mode', $('#file-fit').value);
       fd.append('grayscale', $('#file-grayscale').checked ? 'true' : 'false');
@@ -1091,12 +1406,34 @@
       fd.append('margin_left', String(m.left));
       fd.append('margin_right', String(m.right));
 
-      await apiFetch('/api/print/file', { method: 'POST', body: fd });
+      let resp;
+      if (needUploadNow) {
+        state.isUploading = true;
+        overlay.classList.remove('hidden');
+        resp = await postFormWithProgress('/api/print/file', fd, (pct) => {
+          btn.textContent = pct < 100 ? `正在发送 (${pct}%)...` : '正在提交打印机...';
+          statusText.textContent = pct < 100
+            ? `正在发送待打印文件 (${pct}%)...`
+            : '发送完成，正在加入打印队列...';
+        });
+        if (uploadedWholeOriginal && resp && resp.saved_name) {
+          info.saved_name = resp.saved_name;
+          info.saved_dpi = $('#file-dpi').value;
+        }
+      } else {
+        btn.textContent = '正在提交任务...';
+        resp = await apiFetch('/api/print/file', { method: 'POST', body: fd });
+      }
+
       toast('已加入打印队列，即将开始出纸', 'success', btn);
       await loadJobs();
     } catch (err) {
-      toast(err.message, 'error', btn);
+      if (err && err.message !== '上传已取消') {
+        toast(err.message, 'error', btn);
+      }
     } finally {
+      state.isUploading = false;
+      overlay.classList.add('hidden');
       btn.disabled = !state.uploadedFile;
       btn.textContent = origText;
     }

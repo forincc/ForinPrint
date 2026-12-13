@@ -1,4 +1,4 @@
-const CACHE_NAME = 'forinprint-v28';
+const CACHE_NAME = 'forinprint-v29';
 const ASSETS = ['/', '/static/styles.css', '/static/app.js', '/static/icon.svg', '/manifest.json'];
 
 self.addEventListener('install', (event) => {
@@ -20,6 +20,24 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin || url.pathname.startsWith('/api/')) {
+    return;
+  }
+
+  // 第三方离线引擎 (/static/vendor/) 采用 Cache-First：首次懒加载后永久 0ms 本地秒读
+  if (url.pathname.startsWith('/static/vendor/')) {
+    event.respondWith(
+      caches.open(CACHE_NAME).then((cache) =>
+        cache.match(req).then((cached) => {
+          if (cached) return cached;
+          return fetch(req).then((resp) => {
+            if (resp && resp.ok && resp.type === 'basic') {
+              cache.put(req, resp.clone()).catch(() => {});
+            }
+            return resp;
+          });
+        })
+      )
+    );
     return;
   }
 
