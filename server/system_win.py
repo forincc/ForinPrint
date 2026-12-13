@@ -831,7 +831,7 @@ class CloudflareTunnelManager:
             raise
 
     def _bootstrap_and_run(self, port: int, token: str, fixed_url: str) -> None:
-        retry_delay = 5
+        retry_delay = 3
         while not self._cancel_event.is_set():
             try:
                 binary = find_cloudflared()
@@ -851,16 +851,33 @@ class CloudflareTunnelManager:
                 if self._cancel_event.is_set():
                     return
 
-                # 使用 --protocol http2 走 TCP 443，避免部分宽带对 QUIC/UDP 7844 限流导致掉线
+                # 强制 --edge-ip-version 4（避开国内家宽常见的 IPv6 半通/丢包）+ --protocol http2 + 更高内部重试次数
                 if token:
-                    cmd = [binary, "tunnel", "--no-autoupdate", "--protocol", "http2", "run", "--token", token]
+                    cmd = [
+                        binary,
+                        "tunnel",
+                        "--no-autoupdate",
+                        "--edge-ip-version",
+                        "4",
+                        "--protocol",
+                        "http2",
+                        "--retries",
+                        "10",
+                        "run",
+                        "--token",
+                        token,
+                    ]
                 else:
                     cmd = [
                         binary,
                         "tunnel",
                         "--no-autoupdate",
+                        "--edge-ip-version",
+                        "4",
                         "--protocol",
                         "http2",
+                        "--retries",
+                        "10",
                         "--url",
                         f"http://127.0.0.1:{port}",
                     ]
@@ -889,7 +906,7 @@ class CloudflareTunnelManager:
                         self._error = fatal_error
                     return
                 if connected_once:
-                    retry_delay = 5
+                    retry_delay = 3
             except Exception as exc:
                 if self._cancel_event.is_set():
                     return
@@ -908,7 +925,7 @@ class CloudflareTunnelManager:
                         self._error = f"隧道连接断开，{retry_delay} 秒后自动重连..."
             logger.info("公网穿透已断开，%s 秒后自动重连...", retry_delay)
             self._cancel_event.wait(retry_delay)
-            retry_delay = min(30, retry_delay * 2)
+            retry_delay = min(10, retry_delay + 2)
 
     def _watch_output(
         self, proc: subprocess.Popen, is_named: bool = False, fixed_url: str = ""
