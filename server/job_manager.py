@@ -10,9 +10,15 @@ from typing import Any, Dict, List, Optional
 
 from .config import APP_NAME, JOBS_FILE, UPLOAD_DIR, clamp_margin_mm, ensure_dirs, load_config
 from .printer_engine import (
+    HAS_WIN32,
     SUPPORTED_IMAGE_EXTS,
+    SUPPORTED_OFFICE_EXTS,
+    SUPPORTED_PDF_EXTS,
+    _IS_LOW_POWER_ARM,
+    get_office_cached_pdf,
     load_file_as_images,
     print_images_gdi,
+    print_pdf_direct_cups,
     render_text_to_images,
 )
 
@@ -301,52 +307,83 @@ class JobManager:
             try:
                 cfg = load_config()
                 dpi = int(job.get("dpi") or cfg.get("default_dpi", 300))
+                eff_dpi = (300 if dpi >= 600 else min(200, max(150, dpi))) if _IS_LOW_POWER_ARM else dpi
                 file_path = Path(job["file_path"])
+                job_title = f"{APP_NAME} - {job['filename']}"
 
-                if job.get("kind") == "text":
-                    content = file_path.read_text(encoding="utf-8", errors="replace")
-                    images = render_text_to_images(
-                        content,
-                        title=job.get("note_title", ""),
-                        dpi=dpi,
-                        font_size_pt=int(job.get("font_size", 12)),
-                        margin_top_mm=16.0,
-                        margin_bottom_mm=16.0,
-                        margin_left_mm=18.0,
-                        margin_right_mm=18.0,
-                        show_footer=True,
-                    )
-                    total_pages = len(images)
-                    m_top = m_bottom = m_left = m_right = 0.0
-                else:
-                    images, total_pages = load_file_as_images(
-                        file_path,
+                # Linux/CUPS 下 PDF 原生直通快车道：无自定义边距且缩放适配时，跳过光栅化 0 秒直传 CUPS
+                m_top = float(job.get("margin_top", 10.0))
+                m_bottom = float(job.get("margin_bottom", 10.0))
+                m_left = float(job.get("margin_left", 10.0))
+                m_right = float(job.get("margin_right", 10.0))
+                zero_margins = (m_top == 0.0 and m_bottom == 0.0 and m_left == 0.0 and m_right == 0.0)
+                ext = file_path.suffix.lower()
+                direct_pdf: Optional[Path] = None
+                if (
+                    not HAS_WIN32
+                    and job.get("kind") != "text"
+                    and not job.get("output_file")
+                    and zero_margins
+                    and job.get("fit_mode", "fit") == "fit"
+                ):
+                    if ext in SUPPORTED_PDF_EXTS:
+                        direct_pdf = file_path
+                    elif ext in SUPPORTED_OFFICE_EXTS:
+                        direct_pdf = get_office_cached_pdf(file_path)
+
+                if direct_pdf is not None:
+                    printed_pages, total_pages = print_pdf_direct_cups(
+                        printer_name=job["printer"],
+                        pdf_path=direct_pdf,
+                        copies=job.get("copies", 1),
                         page_range=job.get("page_range", ""),
-                        dpi=dpi,
+                        orientation=job.get("orientation", "auto"),
+                        job_title=job_title,
                     )
-                    m_top = float(job.get("margin_top", 10.0))
-                    m_bottom = float(job.get("margin_bottom", 10.0))
-                    m_left = float(job.get("margin_left", 10.0))
-                    m_right = float(job.get("margin_right", 10.0))
+                    with self._lock:
+                        job["total_pages"] = total_pages
+                else:
+                    if job.get("kind") == "text":
+                        content = file_path.read_text(encoding="utf-8", errors="replace")
+                        images = render_text_to_images(
+                            content,
+                            title=job.get("note_title", ""),
+                            dpi=eff_dpi,
+                            font_size_pt=int(job.get("font_size", 12)),
+                            margin_top_mm=16.0,
+                            margin_bottom_mm=16.0,
+                            margin_left_mm=18.0,
+                            margin_right_mm=18.0,
+                            show_footer=True,
+                        )
+                        total_pages = len(images)
+                        m_top = m_bottom = m_left = m_right = 0.0
+                    else:
+                        images, total_pages = load_file_as_images(
+                            file_path,
+                            page_range=job.get("page_range", ""),
+                            dpi=eff_dpi,
+                        )
 
-                with self._lock:
-                    job["total_pages"] = total_pages
-                    self._save_history()
+                    with self._lock:
+                        job["total_pages"] = total_pages
+                        self._save_history()
 
-                printed_pages = print_images_gdi(
-                    printer_name=job["printer"],
-                    images=images,
-                    copies=job.get("copies", 1),
-                    orientation=job.get("orientation", "auto"),
-                    fit_mode=job.get("fit_mode", "fit"),
-                    grayscale=job.get("grayscale", True),
-                    margin_top=m_top,
-                    margin_bottom=m_bottom,
-                    margin_left=m_left,
-                    margin_right=m_right,
-                    job_title=f"{APP_NAME} - {job['filename']}",
-                    output_file=job.get("output_file"),
-                )
+                    printed_pages = print_images_gdi(
+                        printer_name=job["printer"],
+                        images=images,
+                        copies=job.get("copies", 1),
+                        orientation=job.get("orientation", "auto"),
+                        fit_mode=job.get("fit_mode", "fit"),
+                        grayscale=job.get("grayscale", True),
+                        margin_top=m_top,
+                        margin_bottom=m_bottom,
+                        margin_left=m_left,
+                        margin_right=m_right,
+                        job_title=job_title,
+                        output_file=job.get("output_file"),
+                        dpi=eff_dpi,
+                    )
 
                 with self._lock:
                     job["status"] = "completed"
@@ -363,4 +400,3 @@ class JobManager:
                     self._save_history()
             finally:
                 self._queue.task_done()
-                time.sleep(0.3)
