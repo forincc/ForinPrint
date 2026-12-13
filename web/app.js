@@ -2,12 +2,27 @@
   const state = {
     printers: [],
     defaultPrinter: '',
-    isWindowsLocal: false,
-    docFile: null, // { saved_name, filename, size, type, total_pages }
-    docPreviewPage: 0,
-    imgFile: null,
+    uploadedFile: null,
+    localPreviewUrl: null,
+    previewPage: 0,
+    prefetchedPreviews: new Set(),
+    isUploading: false,
+    uploadXhr: null,
+    hasActiveJobs: false,
+    activeTab: 'file',
+    notePreviewPage: 0,
+    noteTotalPages: 0,
+    notePreviewTimer: null,
+    notePreviewAbort: null,
+    notePreviewCache: new Map(),
     jobsTimer: null,
-    accountStatus: null,
+    printersTimer: null,
+    tunnelPollTimer: null,
+    activeToastEl: null,
+    activeToastTimer: null,
+    lastInteractEl: null,
+    isLocalhost: false,
+    hostStatus: null,
   };
 
   const $ = (sel) => document.querySelector(sel);
@@ -15,25 +30,87 @@
 
   // ==================== 工具函数 ====================
 
-  function toast(msg, type = 'info') {
+  // 自动记录用户最近操作的交互控件，确保所有提示均出现在操作位置附近
+  document.addEventListener('pointerdown', (e) => {
+    const target = e.target && e.target.closest
+      ? e.target.closest('button, .toggle-switch, label, input, select, a, .drop-zone')
+      : null;
+    if (target) state.lastInteractEl = target;
+  }, true);
+
+  function toast(msg, type = 'info', anchorEl = null) {
+    if (state.activeToastTimer) {
+      clearTimeout(state.activeToastTimer);
+      state.activeToastTimer = null;
+    }
+    if (state.activeToastEl) {
+      state.activeToastEl.remove();
+      state.activeToastEl = null;
+    }
+
     const el = document.createElement('div');
-    el.className = `toast ${type}`;
+    el.className = `anchor-toast ${type}`;
+    el.setAttribute('role', 'status');
     el.textContent = msg;
-    $('#toast-container').appendChild(el);
-    setTimeout(() => el.remove(), 3500);
+    el.style.visibility = 'hidden';
+    document.body.appendChild(el);
+
+    const anchor = (anchorEl && anchorEl.isConnected && anchorEl.getBoundingClientRect().width > 0)
+      ? anchorEl
+      : (state.lastInteractEl && state.lastInteractEl.isConnected && state.lastInteractEl.getBoundingClientRect().width > 0
+        ? state.lastInteractEl
+        : null);
+
+    const margin = 12;
+    const gap = 10;
+    const tipRect = el.getBoundingClientRect();
+
+    if (anchor) {
+      const rect = anchor.getBoundingClientRect();
+      const anchorCenterX = rect.left + rect.width / 2;
+      let left = anchorCenterX - tipRect.width / 2;
+      left = Math.max(margin, Math.min(left, window.innerWidth - tipRect.width - margin));
+
+      // 优先显示在操作控件正上方；上方空间不足或位于顶栏时自动翻转到正下方
+      const preferBottom = rect.top < tipRect.height + gap + 18;
+      let top;
+      if (preferBottom) {
+        top = Math.min(window.innerHeight - tipRect.height - margin, rect.bottom + gap);
+        el.classList.add('pos-bottom');
+      } else {
+        top = Math.max(margin, rect.top - tipRect.height - gap);
+        el.classList.add('pos-top');
+      }
+
+      const arrowX = Math.max(14, Math.min(tipRect.width - 14, anchorCenterX - left));
+      el.style.setProperty('--arrow-left', `${arrowX}px`);
+      el.style.left = `${left}px`;
+      el.style.top = `${top}px`;
+    } else {
+      // 无具体操作控件时居中轻浮在页面顶部，不靠右上角
+      el.style.left = `${Math.max(margin, (window.innerWidth - tipRect.width) / 2)}px`;
+      el.style.top = '72px';
+    }
+
+    el.style.visibility = 'visible';
+    state.activeToastEl = el;
+
+    const duration = type === 'error' ? 3200 : 2200;
+    state.activeToastTimer = setTimeout(() => {
+      if (state.activeToastEl === el) {
+        el.classList.add('fade-out');
+        setTimeout(() => {
+          el.remove();
+          if (state.activeToastEl === el) state.activeToastEl = null;
+        }, 180);
+      }
+    }, duration);
   }
 
   function formatBytes(bytes) {
-    if (!bytes) return '0 B';
     if (bytes < 1024) return `${bytes} B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
     return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-  }
-
-  function clampMargin(val) {
-    const n = parseFloat(val);
-    if (Number.isNaN(n)) return 0;
-    return Math.max(0, Math.min(80, Math.round(n * 10) / 10));
   }
 
   function escapeHtml(str) {
@@ -44,11 +121,32 @@
       .replace(/"/g, '&quot;');
   }
 
+  function copyText(text, okMsg = '已复制到剪贴板', anchorEl = null) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(
+        () => toast(okMsg, 'success', anchorEl),
+        () => toast('复制失败，请手动选中复制', 'error', anchorEl)
+      );
+      return;
+    }
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand('copy');
+      toast(okMsg, 'success', anchorEl);
+    } catch (_) {
+      toast('复制失败，请手动选中复制', 'error', anchorEl);
+    }
+    ta.remove();
+  }
+
   async function apiFetch(url, options = {}) {
     const res = await fetch(url, options);
     if (res.status === 401) {
       $('#login-overlay').classList.remove('hidden');
-      throw new Error('请先使用 ForinPrint 账号登录');
+      throw new Error('需要输入访问密码');
     }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -57,7 +155,7 @@
     return data;
   }
 
-  // ==================== 初始化与账号鉴权 ====================
+  // ==================== 初始化与鉴权 ====================
 
   async function checkAuthAndBoot() {
     if ('serviceWorker' in navigator) {
@@ -65,139 +163,374 @@
     }
 
     try {
-      const auth = await fetch('/api/auth/status').then((r) => r.json());
-      if (auth.auth_required && !auth.authenticated) {
-        if (auth.account_username) {
-          $('#login-username').value = auth.account_username;
-          $('#login-subtitle').textContent = `请输入与主机绑定的账号 (${auth.account_username}) 密码`;
-        }
+      // 单次合并请求完成首屏鉴权与全量初始化，减少公网多轮往返延迟
+      const boot = await fetch('/api/bootstrap').then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      });
+      const auth = boot.auth || {};
+      applyLocalhostVisibility(Boolean(auth.is_localhost));
+      if (auth.pin_enabled && !auth.authenticated) {
         $('#login-overlay').classList.remove('hidden');
         return;
       }
       $('#login-overlay').classList.add('hidden');
-      await loadAllData();
-      startJobsPolling();
-    } catch (err) {
-      toast('连接 ForinPrint 打印服务失败，请确认服务已启动', 'error');
+      if (boot.system_info) applySystemInfo(boot.system_info);
+      if (boot.printers) applyPrinters(boot.printers);
+      if (boot.settings) applySettings(boot.settings);
+      if (Array.isArray(boot.jobs)) applyJobs(boot.jobs);
+      if (boot.host_status) applyHostStatus(boot.host_status);
+      applyHashRoute();
+      startAutoRefresh();
+    } catch (_) {
+      toast('连接打印服务失败，请确认主机已启动 ForinPrint', 'error');
     }
   }
 
+  function applyLocalhostVisibility(isLocal) {
+    state.isLocalhost = Boolean(isLocal);
+    const settingsBtn = $('#tab-btn-settings');
+    const settingsPanel = $('#tab-settings');
+    const tabbar = $('#tabbar-inner');
+    if (settingsBtn) settingsBtn.classList.toggle('hidden', !state.isLocalhost);
+    if (tabbar) tabbar.classList.toggle('remote-tabs', !state.isLocalhost);
+    if (!state.isLocalhost && settingsPanel && settingsPanel.classList.contains('active')) {
+      switchTab('file');
+    }
+  }
+
+  function switchTab(target) {
+    if (target === 'settings' && !state.isLocalhost) {
+      target = 'file';
+    }
+    state.activeTab = target;
+    $$('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === target));
+    $$('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${target}`));
+    if (target === 'queue') loadJobs().catch(() => {});
+    if (target === 'settings' && state.isLocalhost) {
+      loadSystemInfo().catch(() => {});
+      loadHostStatus().catch(() => {});
+    }
+    startAutoRefresh();
+  }
+
+  function applyHashRoute() {
+    const h = (window.location.hash || '').replace('#', '').trim();
+    const allowed = state.isLocalhost ? ['file', 'note', 'queue', 'settings'] : ['file', 'note', 'queue'];
+    if (allowed.includes(h)) {
+      switchTab(h);
+    } else if (h === 'settings' && !state.isLocalhost) {
+      switchTab('file');
+    }
+  }
+
+  window.addEventListener('hashchange', applyHashRoute);
+
   $('#login-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const username = $('#login-username').value.trim();
-    const password = $('#login-password').value;
+    const pin = $('#login-pin').value.trim();
     $('#login-error').classList.add('hidden');
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, password, pin: password }),
+        body: JSON.stringify({ pin }),
       });
       if (!res.ok) {
         const d = await res.json().catch(() => ({}));
-        throw new Error(d.detail || '账号或密码错误');
+        throw new Error(d.detail || '密码错误');
       }
-      $('#login-password').value = '';
+      $('#login-pin').value = '';
       $('#login-overlay').classList.add('hidden');
-      toast('登录成功', 'success');
+      toast('验证成功', 'success');
       await loadAllData();
-      startJobsPolling();
+      startAutoRefresh();
     } catch (err) {
       $('#login-error').textContent = err.message;
       $('#login-error').classList.remove('hidden');
     }
   });
 
-  // ==================== 数据加载 ====================
+  // ==================== 加载系统、本机控制、打印机、设置与任务 ====================
 
   async function loadAllData() {
-    await Promise.all([
-      loadSystemInfo(),
-      loadPrinters(),
-      loadSettings(),
-      loadJobs(),
-      loadRecentDocuments(),
-    ]);
+    const tasks = [loadSystemInfo(), loadPrinters(), loadSettings(), loadJobs()];
+    if (state.isLocalhost) {
+      tasks.push(loadHostStatus());
+    }
+    await Promise.all(tasks);
+  }
+
+  function applySystemInfo(info) {
+    applyLocalhostVisibility(Boolean(info.is_localhost));
+    $('#host-subtitle').textContent = `${info.hostname} · ${info.os}`;
+    if (!state.isLocalhost) {
+      return;
+    }
+    const qrUrl = `/api/qrcode?url=${encodeURIComponent(info.primary_url || '')}`;
+    const qrImg = $('#qr-image');
+    if (qrImg && qrImg.dataset.lastUrl !== qrUrl) {
+      qrImg.dataset.lastUrl = qrUrl;
+      qrImg.src = qrUrl;
+    }
+
+    const urlList = $('#access-urls');
+    urlList.innerHTML = '';
+    const urls = [];
+    if (info.public_url) {
+      urls.push({ label: '公网地址', url: info.public_url });
+    }
+    (info.lan_urls || []).forEach((u, idx) => {
+      urls.push({ label: idx === 0 ? '局域网地址' : `备用地址 ${idx}`, url: u });
+    });
+
+    urls.forEach((item) => {
+      const row = document.createElement('div');
+      row.className = 'url-row';
+      row.innerHTML = `
+        <div><strong>${escapeHtml(item.label)}：</strong><span>${escapeHtml(item.url)}</span></div>
+        <button type="button" class="btn btn-ghost btn-sm">复制</button>
+      `;
+      const copyBtn = row.querySelector('button');
+      copyBtn.addEventListener('click', () => copyText(item.url, '已复制访问链接', copyBtn));
+      urlList.appendChild(row);
+    });
   }
 
   async function loadSystemInfo() {
     const info = await apiFetch('/api/system/info');
-    $('#host-subtitle').textContent = `${info.device_name || info.hostname} · ${info.os}`;
-    state.isWindowsLocal = Boolean(info.is_windows && info.is_localhost);
-    updateAccountUI(info.account);
+    applySystemInfo(info);
+  }
 
-    if (state.isWindowsLocal) {
-      $('#windows-native-controls').classList.remove('hidden');
-      try {
-        const ws = await apiFetch('/api/system/windows-status');
-        $('#set-win-autostart').checked = Boolean(ws.autostart_enabled);
-      } catch (_) {}
-    } else {
-      $('#windows-native-controls').classList.add('hidden');
+  function setSwitchPending(inputEl, pending) {
+    if (!inputEl) return;
+    inputEl.disabled = Boolean(pending);
+    const wrap = inputEl.closest('.toggle-switch');
+    if (wrap) {
+      wrap.classList.toggle('is-pending', Boolean(pending));
+      wrap.setAttribute('aria-busy', pending ? 'true' : 'false');
     }
   }
 
-  function updateAccountUI(acc) {
-    if (!acc) return;
-    state.accountStatus = acc;
-    const pill = $('#account-pill');
-    const stateText = $('#acc-state-text');
-    const channelText = $('#acc-channel-text');
-    const errRow = $('#acc-error-row');
-    const unbindBtn = $('#btn-unbind');
-
-    if (acc.device_name && !$('#acc-device-name').value) {
-      $('#acc-device-name').value = acc.device_name;
+  function stopTunnelPolling() {
+    if (state.tunnelPollTimer) {
+      clearInterval(state.tunnelPollTimer);
+      state.tunnelPollTimer = null;
     }
-    if (acc.cloud_server_url && !$('#acc-cloud-url').value) {
-      $('#acc-cloud-url').value = acc.cloud_server_url;
+  }
+
+  function startTunnelPolling() {
+    if (state.tunnelPollTimer) return;
+    state.tunnelPollTimer = setInterval(async () => {
+      if (!state.isLocalhost) {
+        stopTunnelPolling();
+        return;
+      }
+      await loadHostStatus();
+      const t = state.hostStatus && state.hostStatus.tunnel;
+      if (!t || !t.starting) {
+        stopTunnelPolling();
+        loadSystemInfo().catch(() => {});
+      }
+    }, 1200);
+  }
+
+  function applyHostStatus(st) {
+    const hadPrevStatus = Boolean(state.hostStatus);
+    const prevUrl = state.hostStatus && state.hostStatus.tunnel ? state.hostStatus.tunnel.url : '';
+    state.hostStatus = st;
+    const isWin = Boolean(st.is_windows);
+    $('#host-control-card').classList.remove('hidden');
+
+    const tileFw = $('#tile-firewall');
+    const tileAs = $('#tile-autostart');
+    const btnDataDir = $('#btn-open-data-dir');
+    if (tileFw) tileFw.classList.toggle('hidden', !isWin);
+    if (tileAs) tileAs.classList.toggle('hidden', !isWin);
+    if (btnDataDir) btnDataDir.classList.toggle('hidden', !isWin);
+
+    if (!isWin) {
+      $('#firewall-banner').classList.add('hidden');
+    } else {
+      // 顶部防火墙未放行提醒横幅（仅系统防火墙已开启且尚未放行时展示）
+      $('#banner-port').textContent = String(st.port || 8899);
+      $('#firewall-banner').classList.toggle('hidden', Boolean(st.firewall_allowed));
+
+      // 1. 防火墙放行开关
+      const fwSwitch = $('#switch-firewall');
+      const fwDesc = $('#fw-desc');
+      if (fwSwitch && !fwSwitch.disabled) {
+        fwSwitch.checked = Boolean(st.firewall_switch);
+      }
+      if (st.firewall_enabled === false) {
+        fwDesc.textContent = st.firewall_switch
+          ? '已开启；当前系统防火墙已关闭，无需额外放行'
+          : '系统防火墙当前已关闭（无需额外放行）';
+      } else if (st.firewall_allowed) {
+        fwDesc.textContent = `已放行 TCP ${st.port} 端口，局域网设备可正常访问`;
+      } else {
+        fwDesc.textContent = `系统防火墙已开启，打开开关将在后台自动放行 TCP ${st.port} 端口`;
+      }
+
+      // 2. 开机自启动开关
+      const asSwitch = $('#switch-autostart');
+      const asDesc = $('#autostart-desc');
+      if (asSwitch && !asSwitch.disabled) {
+        asSwitch.checked = Boolean(st.autostart_enabled);
+      }
+      asDesc.textContent = st.autostart_enabled
+        ? '已开启，开机后将在系统托盘静默运行'
+        : '开机后自动在右下角系统托盘静默运行，不弹黑框';
     }
 
-    if (acc.bound) {
-      unbindBtn.classList.remove('hidden');
-      $('#acc-username').value = acc.username;
-      if (acc.mode === 'cloud+lan') {
-        if (acc.cloud_connected) {
-          pill.className = 'status-pill pill-ok';
-          pill.textContent = `账号: ${acc.username} · 云在线`;
-          stateText.textContent = `已绑定账号：${acc.username}`;
-          channelText.textContent = '云中继已连接 + 局域网自动发现已开启';
-        } else {
-          pill.className = 'status-pill pill-warn';
-          pill.textContent = `账号: ${acc.username} · 局域网`;
-          stateText.textContent = `已绑定账号：${acc.username}（云中继重连中）`;
-          channelText.textContent = '当前可用局域网自动发现，正在尝试连接云中继...';
+    // 3. 开启公网穿透开关（Windows 与 Linux/Armbian 均支持）
+    const t = st.tunnel || {};
+    const tSwitch = $('#switch-tunnel');
+    const tDesc = $('#tunnel-desc');
+    const tunnelPending = (t.phase === 'downloading' || t.phase === 'starting') && !t.error;
+
+    if (tSwitch) {
+      if (tunnelPending) {
+        tSwitch.checked = true;
+        setSwitchPending(tSwitch, true);
+      } else {
+        setSwitchPending(tSwitch, false);
+        tSwitch.checked = Boolean(t.enabled);
+      }
+    }
+
+    if (t.phase === 'downloading') {
+      const pct = t.progress > 0 ? ` (${t.progress}%)` : '';
+      tDesc.textContent = `正在后台自动准备穿透组件${pct}，完成后自动连接...`;
+      startTunnelPolling();
+    } else if (t.phase === 'starting') {
+      tDesc.textContent = t.error || '正在后台建立公网隧道，请稍候...';
+      startTunnelPolling();
+    } else if (t.phase === 'running') {
+      tDesc.textContent = t.mode === 'named'
+        ? '固定隧道已连接，下方二维码与公网链接已就绪'
+        : '已开启，下方二维码与公网链接已自动更新';
+      stopTunnelPolling();
+      if (hadPrevStatus && prevUrl !== t.url) {
+        loadSystemInfo().catch(() => {});
+      }
+    } else if (t.phase === 'error' && t.error) {
+      tDesc.textContent = t.error;
+      stopTunnelPolling();
+    } else {
+      tDesc.textContent = '开启后生成公网链接，实现远程打印';
+      stopTunnelPolling();
+    }
+  }
+
+  async function loadHostStatus() {
+    if (!state.isLocalhost) return;
+    try {
+      const st = await apiFetch('/api/system/host-status');
+      applyHostStatus(st);
+    } catch (_) {
+      $('#host-control-card').classList.add('hidden');
+      stopTunnelPolling();
+    }
+  }
+
+  async function setFirewallEnabled(enabled, anchorEl = null) {
+    const fwSwitch = $('#switch-firewall');
+    const bannerBtn = $('#btn-banner-firewall');
+    const tipAnchor = anchorEl || (fwSwitch ? fwSwitch.closest('.toggle-switch') : bannerBtn);
+    setSwitchPending(fwSwitch, true);
+    if (bannerBtn) bannerBtn.disabled = true;
+    try {
+      const res = await apiFetch('/api/system/firewall', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+      toast(res.message || (enabled ? '已开启防火墙放行' : '已关闭防火墙放行'), 'success', tipAnchor);
+    } catch (err) {
+      toast(err.message, 'error', tipAnchor);
+    } finally {
+      setSwitchPending(fwSwitch, false);
+      if (bannerBtn) bannerBtn.disabled = false;
+      await loadHostStatus().catch(() => {});
+    }
+  }
+
+  $('#btn-banner-firewall').addEventListener('click', (e) => setFirewallEnabled(true, e.currentTarget));
+
+  $('#switch-firewall').addEventListener('change', (e) => {
+    setFirewallEnabled(Boolean(e.target.checked), e.target.closest('.toggle-switch'));
+  });
+
+  $('#switch-autostart').addEventListener('change', async (e) => {
+    const sw = e.target;
+    const anchor = sw.closest('.toggle-switch');
+    const enabled = Boolean(sw.checked);
+    setSwitchPending(sw, true);
+    try {
+      const res = await apiFetch('/api/system/autostart', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+      toast(res.autostart_enabled ? '已开启开机自启动' : '已关闭开机自启动', 'success', anchor);
+    } catch (err) {
+      toast(err.message, 'error', anchor);
+    } finally {
+      setSwitchPending(sw, false);
+      await loadHostStatus().catch(() => {});
+    }
+  });
+
+  $('#btn-open-data-dir').addEventListener('click', async (e) => {
+    try {
+      await apiFetch('/api/system/open-data-dir', { method: 'POST' });
+    } catch (err) {
+      toast(err.message, 'error', e.currentTarget);
+    }
+  });
+
+  $('#switch-tunnel').addEventListener('change', async (e) => {
+    const sw = e.target;
+    const anchor = sw.closest('.toggle-switch');
+    const enabled = Boolean(sw.checked);
+    setSwitchPending(sw, true);
+    let keepPending = false;
+    try {
+      const res = await apiFetch('/api/system/tunnel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+      const t = res.tunnel || {};
+      if (enabled) {
+        if (t.phase === 'running') {
+          toast('公网穿透已开启，二维码已自动更新', 'success', anchor);
+        } else if (t.phase === 'downloading' || t.phase === 'starting') {
+          keepPending = true;
+          toast('正在后台自动准备并启动公网穿透...', 'info', anchor);
+          startTunnelPolling();
         }
       } else {
-        pill.className = 'status-pill pill-info';
-        pill.textContent = `账号: ${acc.username} · 局域网`;
-        stateText.textContent = `已绑定账号：${acc.username}`;
-        channelText.textContent = acc.lan_discovery_active
-          ? '局域网自动发现已就绪（同 Wi-Fi 手机免网址直连）'
-          : '局域网自动发现未启动';
+        stopTunnelPolling();
+        toast('已关闭公网穿透', 'success', anchor);
       }
-    } else {
-      unbindBtn.classList.add('hidden');
-      pill.className = 'status-pill pill-muted';
-      pill.textContent = '未绑定账号';
-      stateText.textContent = '尚未绑定 ForinPrint 账号';
-      channelText.textContent = '绑定账号后，手机客户端登录同账号即可自动连接，无需扫码';
+      await Promise.all([loadHostStatus(), loadSystemInfo()]);
+    } catch (err) {
+      toast(err.message, 'error', anchor);
+      await loadHostStatus().catch(() => {});
+    } finally {
+      if (!keepPending) {
+        setSwitchPending(sw, false);
+      }
     }
+  });
 
-    if (acc.cloud_error) {
-      errRow.textContent = `云中继提示：${acc.cloud_error}`;
-      errRow.classList.remove('hidden');
-    } else {
-      errRow.classList.add('hidden');
-    }
-  }
-
-  async function loadPrinters() {
-    const data = await apiFetch('/api/printers');
+  function applyPrinters(data) {
     state.printers = data.printers || [];
     state.defaultPrinter = data.default_printer || '';
 
-    const selects = ['#doc-printer', '#img-printer', '#set-default-printer'];
+    const selects = ['#file-printer', '#note-printer', '#set-default-printer'];
     selects.forEach((sel) => {
       const el = $(sel);
       const prev = el.value;
@@ -205,15 +538,16 @@
       if (state.printers.length === 0) {
         const opt = document.createElement('option');
         opt.value = '';
-        opt.textContent = '未检测到可用打印机';
+        opt.textContent = '未检测到打印机';
         el.appendChild(opt);
         return;
       }
       state.printers.forEach((p) => {
         const opt = document.createElement('option');
         opt.value = p.name;
-        const tag = p.is_default ? ' [系统默认]' : '';
-        opt.textContent = `${p.name}${tag} (${p.status_text})`;
+        const tag = p.is_default ? ' [默认]' : '';
+        const stSuffix = p.status_level && p.status_level !== 'ready' ? ` (${p.status_text})` : '';
+        opt.textContent = `${p.name}${tag}${stSuffix}`;
         el.appendChild(opt);
       });
       if (prev && state.printers.some((p) => p.name === prev)) {
@@ -226,53 +560,72 @@
     updatePrinterBadge();
   }
 
-  function updatePrinterBadge() {
-    const chosenName = $('#doc-printer').value || state.defaultPrinter;
-    const p = state.printers.find((x) => x.name === chosenName);
-    const badge = $('#printer-badge');
-    if (!p) {
-      badge.className = 'status-pill pill-err';
-      badge.textContent = '未连接打印机';
-      return;
-    }
-    badge.className = `status-pill ${p.is_ready ? 'pill-ok' : 'pill-warn'}`;
-    badge.textContent = `${p.name.slice(0, 22)} · ${p.status_text}`;
+  async function loadPrinters(force = false) {
+    const data = await apiFetch(force ? '/api/printers?force=1' : '/api/printers');
+    applyPrinters(data);
   }
 
-  $('#doc-printer').addEventListener('change', updatePrinterBadge);
-  $('#img-printer').addEventListener('change', updatePrinterBadge);
+  function updatePrinterBadge() {
+    const chosenName = $('#file-printer').value || state.defaultPrinter;
+    const p = state.printers.find((x) => x.name === chosenName);
+    const badge = $('#printer-badge');
+    const textEl = $('#printer-badge-text');
+    if (!p) {
+      badge.className = 'status-pill status-badge-btn pill-muted';
+      textEl.textContent = '未连接打印机';
+      badge.title = '未检测到可用打印机（点击立即重新检测）';
+      return;
+    }
+
+    // 统一归纳为 4 种状态颜色：ready(绿) / busy(蓝) / error(橙) / offline(灰)
+    // 右上角仅通过颜色与圆点区分状态，不拼接状态文字；状态文字仅在下拉列表中展示
+    const level = p.status_level || (p.is_ready ? 'ready' : 'error');
+    const levelClassMap = {
+      ready: 'pill-ok',
+      busy: 'pill-busy',
+      error: 'pill-warn',
+      offline: 'pill-muted',
+    };
+    const pillClass = levelClassMap[level] || 'pill-ok';
+    const shortName = p.name.length > 26 ? `${p.name.slice(0, 26)}…` : p.name;
+
+    badge.className = `status-pill status-badge-btn ${pillClass}`;
+    textEl.textContent = shortName;
+    const detail = p.status_detail || p.status_text || '就绪';
+    badge.title = `${p.name} · ${detail}（自动刷新中，点击可立即检查）`;
+  }
+
+  $('#file-printer').addEventListener('change', updatePrinterBadge);
+
+  $('#printer-badge').addEventListener('click', (e) => {
+    const anchor = e.currentTarget;
+    Promise.all([loadPrinters(true), loadJobs()])
+      .then(() => toast('已刷新打印机与任务状态', 'success', anchor))
+      .catch((err) => toast(err.message || '刷新失败', 'error', anchor));
+  });
+
+  function applySettings(s) {
+    $('#file-dpi').value = String(s.default_dpi || 300);
+    $('#file-grayscale').checked = Boolean(s.default_grayscale);
+    $('#set-default-dpi').value = String(s.default_dpi || 300);
+    $('#set-default-grayscale').checked = Boolean(s.default_grayscale);
+    $('#set-default-printer').value = s.default_printer || state.defaultPrinter;
+    $('#set-watch-enabled').checked = Boolean(s.watch_folder_enabled);
+    $('#set-watch-path').value = s.watch_folder_path || '';
+    $('#set-public-url').value = s.public_url || '';
+    $('#pin-status-tag').textContent = s.pin_enabled ? '（当前已开启密码保护）' : '（当前未设置密码）';
+    const cfTag = $('#cf-token-status-tag');
+    if (cfTag) cfTag.textContent = s.cloudflared_token_set ? '（已配置固定隧道）' : '（未配置）';
+
+    // 默认纸张边距为无边距 (0mm)，当用户选择图片时会自动切换为 10mm
+    if (!state.uploadedFile) {
+      setUniformMargins(0);
+    }
+  }
 
   async function loadSettings() {
     const s = await apiFetch('/api/settings');
-    const dpiStr = String(s.default_dpi || 300);
-    const gray = Boolean(s.default_grayscale);
-
-    $('#doc-dpi').value = dpiStr;
-    $('#img-dpi').value = dpiStr;
-    $('#set-default-dpi').value = dpiStr;
-
-    $('#doc-grayscale').checked = gray;
-    $('#img-grayscale').checked = gray;
-    $('#set-default-grayscale').checked = gray;
-
-    $('#set-default-printer').value = s.default_printer || state.defaultPrinter;
-    $('#acc-device-name').value = s.device_name || '';
-    $('#acc-cloud-url').value = s.cloud_server_url || '';
-    $('#set-lan-discovery').checked = Boolean(s.lan_discovery_enabled);
-    $('#set-watch-enabled').checked = Boolean(s.watch_folder_enabled);
-    $('#set-watch-path').value = s.watch_folder_path || '';
-
-    const mt = s.default_margin_top_mm ?? 10;
-    const mb = s.default_margin_bottom_mm ?? 10;
-    const ml = s.default_margin_left_mm ?? 10;
-    const mr = s.default_margin_right_mm ?? 10;
-
-    setScopeMargins('doc', mt, mb, ml, mr);
-    setScopeMargins('img', mt, mb, ml, mr);
-    $('#set-margin-top').value = mt;
-    $('#set-margin-bottom').value = mb;
-    $('#set-margin-left').value = ml;
-    $('#set-margin-right').value = mr;
+    applySettings(s);
   }
 
   // ==================== 标签切换 ====================
@@ -280,366 +633,653 @@
   $$('.tab-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       const target = btn.dataset.tab;
-      $$('.tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
-      $$('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${target}`));
-      if (target === 'queue') loadJobs();
-      if (target === 'document') loadRecentDocuments();
-      if (target === 'settings') loadSystemInfo();
+      switchTab(target);
+      if (window.location.hash !== `#${target}`) {
+        history.replaceState(null, '', `#${target}`);
+      }
     });
   });
 
-  $('#btn-refresh-all').addEventListener('click', () => {
-    loadAllData()
-      .then(() => toast('已刷新打印机、账号与任务状态', 'success'))
-      .catch((e) => toast(e.message, 'error'));
-  });
+  // ==================== 纸张边距预设与可视化 ====================
 
-  // ==================== 四边独立边距逻辑与可视化 A4 预览 ====================
-
-  function getScopeMargins(scope) {
+  function getMargins() {
+    const clamp = (id) => {
+      const v = parseFloat($(id).value);
+      return Number.isFinite(v) ? Math.max(0, Math.min(80, v)) : 0;
+    };
     return {
-      top: clampMargin($(`#${scope}-margin-top`).value),
-      bottom: clampMargin($(`#${scope}-margin-bottom`).value),
-      left: clampMargin($(`#${scope}-margin-left`).value),
-      right: clampMargin($(`#${scope}-margin-right`).value),
+      top: clamp('#margin-top'),
+      bottom: clamp('#margin-bottom'),
+      left: clamp('#margin-left'),
+      right: clamp('#margin-right'),
     };
   }
 
-  function setScopeMargins(scope, top, bottom, left, right) {
-    $(`#${scope}-margin-top`).value = top;
-    $(`#${scope}-margin-bottom`).value = bottom;
-    $(`#${scope}-margin-left`).value = left;
-    $(`#${scope}-margin-right`).value = right;
-    updatePaperPreview(scope);
+  function setUniformMargins(mm) {
+    const v = String(mm);
+    $('#margin-top').value = v;
+    $('#margin-bottom').value = v;
+    $('#margin-left').value = v;
+    $('#margin-right').value = v;
+    syncMarginPreview();
   }
 
-  function updatePaperPreview(scope) {
-    const sheet = $(`#${scope}-paper-sheet`);
-    const frame = $(`#${scope}-margin-frame`);
-    const imgEl = $(`#${scope}-preview-img`);
-    const readout = $(`#${scope}-margin-readout`);
-    if (!sheet || !frame) return;
-
-    const orientation = $(`#${scope}-orientation`).value;
-    const fitMode = $(`#${scope}-fit`).value;
-    const grayscale = $(`#${scope}-grayscale`).checked;
-    const fileInfo = scope === 'doc' ? state.docFile : state.imgFile;
-
-    let isLandscape = orientation === 'landscape';
-    if (orientation === 'auto' && fileInfo && fileInfo.width && fileInfo.height) {
-      isLandscape = fileInfo.width > fileInfo.height;
+  function resolvePreviewLandscape() {
+    const orientation = $('#file-orientation') ? $('#file-orientation').value : 'auto';
+    if (orientation === 'landscape') return true;
+    if (orientation === 'portrait') return false;
+    // 自动适配：根据当前预览页的实际宽高比决定横纸或竖纸
+    const img = $('#preview-img');
+    if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
+      return img.naturalWidth > img.naturalHeight;
     }
-
-    sheet.classList.toggle('landscape', isLandscape);
-    const paperWmm = isLandscape ? 297 : 210;
-    const paperHmm = isLandscape ? 210 : 297;
-
-    const m = getScopeMargins(scope);
-    const topPct = Math.min(44, (m.top / paperHmm) * 100);
-    const bottomPct = Math.min(44, (m.bottom / paperHmm) * 100);
-    const leftPct = Math.min(44, (m.left / paperWmm) * 100);
-    const rightPct = Math.min(44, (m.right / paperWmm) * 100);
-
-    frame.style.top = `${topPct}%`;
-    frame.style.bottom = `${bottomPct}%`;
-    frame.style.left = `${leftPct}%`;
-    frame.style.right = `${rightPct}%`;
-
-    if (imgEl) {
-      imgEl.classList.toggle('fit-fill', fitMode === 'fill');
-      imgEl.classList.toggle('grayscale', grayscale);
+    const info = state.uploadedFile;
+    if (info && info.width && info.height) {
+      return info.width > info.height;
     }
+    return false;
+  }
 
-    if (readout) {
-      const availW = Math.max(10, Math.round((paperWmm - m.left - m.right) * 10) / 10);
-      const availH = Math.max(10, Math.round((paperHmm - m.top - m.bottom) * 10) / 10);
-      readout.textContent = `A4 边距：上 ${m.top} · 下 ${m.bottom} · 左 ${m.left} · 右 ${m.right} mm（内容区 ${availW} × ${availH} mm）`;
+  function syncMarginPreview() {
+    const m = getMargins();
+    const isLandscape = resolvePreviewLandscape();
+    const paperW = isLandscape ? 297 : 210;
+    const sheet = $('#a4-sheet');
+    if (sheet) {
+      sheet.classList.toggle('is-landscape', isLandscape);
+      // CSS 中四边 padding 百分比均相对于包含块宽度计算，因此统一除以 paperW 即可精确按毫米等比缩放
+      sheet.style.paddingTop = `${(m.top / paperW) * 100}%`;
+      sheet.style.paddingBottom = `${(m.bottom / paperW) * 100}%`;
+      sheet.style.paddingLeft = `${(m.left / paperW) * 100}%`;
+      sheet.style.paddingRight = `${(m.right / paperW) * 100}%`;
+    }
+    const img = $('#preview-img');
+    if (img) {
+      img.classList.toggle('fit-fill', $('#file-fit').value === 'fill');
+    }
+    const uniform = m.top === m.bottom && m.top === m.left && m.top === m.right;
+    const dirTag = isLandscape ? '横向' : '纵向';
+    const marginTag = uniform
+      ? (m.top === 0 ? '无边距' : `边距 ${m.top}mm`)
+      : `边距 ${m.top}/${m.right}/${m.bottom}/${m.left}mm`;
+    $('#preview-margin-tag').textContent = `${dirTag} · ${marginTag}`;
+
+    $$('.preset-btn').forEach((b) => {
+      const val = parseFloat(b.dataset.margin);
+      b.classList.toggle('active', uniform && val === m.top);
+    });
+  }
+
+  $$('.preset-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      setUniformMargins(btn.dataset.margin);
+    });
+  });
+
+  ['#margin-top', '#margin-bottom', '#margin-left', '#margin-right', '#file-fit', '#file-orientation'].forEach((sel) => {
+    $(sel).addEventListener('input', syncMarginPreview);
+    $(sel).addEventListener('change', syncMarginPreview);
+  });
+
+  $('#preview-img').addEventListener('load', syncMarginPreview);
+
+  $('#btn-toggle-margins').addEventListener('click', () => {
+    const box = $('#custom-margins');
+    const hidden = box.classList.toggle('hidden');
+    $('#btn-toggle-margins').textContent = hidden ? '自定义四边 ▾' : '收起四边 ▴';
+  });
+
+  // ==================== 文件上传与预览 ====================
+
+  const dropZone = $('#drop-zone');
+  const fileInput = $('#file-input');
+
+  dropZone.addEventListener('click', () => fileInput.click());
+  dropZone.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    dropZone.classList.add('dragover');
+  });
+  dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragover'));
+  dropZone.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dropZone.classList.remove('dragover');
+    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+      handleFileSelected(e.dataTransfer.files[0]);
+    }
+  });
+  fileInput.addEventListener('change', () => {
+    if (fileInput.files && fileInput.files[0]) {
+      handleFileSelected(fileInput.files[0]);
+    }
+  });
+
+  function isBrowserPreviewableImage(file) {
+    if (!file) return false;
+    const name = (file.name || '').toLowerCase();
+    return /\.(jpe?g|png|webp|bmp|gif)$/.test(name);
+  }
+
+  function revokeLocalPreviewUrl() {
+    if (state.localPreviewUrl) {
+      URL.revokeObjectURL(state.localPreviewUrl);
+      state.localPreviewUrl = null;
     }
   }
 
-  ['doc', 'img'].forEach((scope) => {
-    const sides = ['top', 'bottom', 'left', 'right'];
-    sides.forEach((side) => {
-      const input = $(`#${scope}-margin-${side}`);
-      input.addEventListener('input', () => {
-        if ($(`#${scope}-margin-sync`).checked) {
-          const val = input.value;
-          sides.forEach((other) => {
-            if (other !== side) $(`#${scope}-margin-${other}`).value = val;
-          });
-        }
-        updatePaperPreview(scope);
-      });
-    });
-
-    $(`#${scope}-orientation`).addEventListener('change', () => updatePaperPreview(scope));
-    $(`#${scope}-fit`).addEventListener('change', () => updatePaperPreview(scope));
-    $(`#${scope}-grayscale`).addEventListener('change', () => updatePaperPreview(scope));
-  });
-
-  $$('.chip-btn[data-preset]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const scope = btn.dataset.scope;
-      const v = parseFloat(btn.dataset.preset);
-      setScopeMargins(scope, v, v, v, v);
-    });
-  });
-
-  // 份数加减按钮
-  $$('.stepper-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const input = $(`#${btn.dataset.target}`);
-      const next = Math.max(1, Math.min(99, (parseInt(input.value, 10) || 1) + parseInt(btn.dataset.step, 10)));
-      input.value = String(next);
-    });
-  });
-
-  // ==================== 1. 文档上传、最近文档与打印 ====================
-
-  const docDropZone = $('#doc-drop-zone');
-  const docInput = $('#doc-file-input');
-
-  docDropZone.addEventListener('click', () => docInput.click());
-  docDropZone.addEventListener('dragover', (e) => {
-    e.preventDefault();
-    docDropZone.classList.add('dragover');
-  });
-  docDropZone.addEventListener('dragleave', () => docDropZone.classList.remove('dragover'));
-  docDropZone.addEventListener('drop', (e) => {
-    e.preventDefault();
-    docDropZone.classList.remove('dragover');
-    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-      uploadAndSelectFile(e.dataTransfer.files[0], 'document');
+  async function optimizeImageForUpload(file) {
+    // 仅对大于 1.5MB 的常见照片做智能保真压缩（保持 A4 300~600 DPI 足够清晰度，大幅减少公网上传时间）
+    const name = (file.name || '').toLowerCase();
+    if (!/\.(jpe?g|png|webp)$/.test(name) || file.size < 1.5 * 1024 * 1024) {
+      return file;
     }
-  });
-  docInput.addEventListener('change', () => {
-    if (docInput.files && docInput.files[0]) {
-      uploadAndSelectFile(docInput.files[0], 'document');
+    const dpiVal = parseInt($('#file-dpi') ? $('#file-dpi').value : '300', 10) || 300;
+    const maxEdge = dpiVal >= 600 ? 4800 : 3200;
+
+    let bitmap = null;
+    try {
+      if (typeof createImageBitmap === 'function') {
+        bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+      }
+    } catch (_) {
+      bitmap = null;
     }
-  });
-
-  // ==================== 2. 图片上传与打印 ====================
-
-  const imgDropZone = $('#img-drop-zone');
-  const imgInput = $('#img-file-input');
-
-  imgDropZone.addEventListener('click', () => imgInput.click());
-  imgDropZone.addEventListener('dragover', (e) => {
-    e.preventDefault();
-    imgDropZone.classList.add('dragover');
-  });
-  imgDropZone.addEventListener('dragleave', () => imgDropZone.classList.remove('dragover'));
-  imgDropZone.addEventListener('drop', (e) => {
-    e.preventDefault();
-    imgDropZone.classList.remove('dragover');
-    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-      uploadAndSelectFile(e.dataTransfer.files[0], 'image');
-    }
-  });
-  imgInput.addEventListener('change', () => {
-    if (imgInput.files && imgInput.files[0]) {
-      uploadAndSelectFile(imgInput.files[0], 'image');
-    }
-  });
-
-  async function uploadAndSelectFile(file, mediaType) {
-    const fd = new FormData();
-    fd.append('file', file);
-    fd.append('media_type', mediaType);
-    toast(`正在上传并解析 ${file.name}...`);
 
     try {
-      const info = await apiFetch('/api/upload', { method: 'POST', body: fd });
-      if (mediaType === 'image') {
-        selectImageInfo(info);
+      let srcW;
+      let srcH;
+      let drawSrc = bitmap;
+
+      if (!drawSrc) {
+        drawSrc = await new Promise((resolve, reject) => {
+          const img = new Image();
+          const tmpUrl = URL.createObjectURL(file);
+          img.onload = () => {
+            URL.revokeObjectURL(tmpUrl);
+            resolve(img);
+          };
+          img.onerror = (err) => {
+            URL.revokeObjectURL(tmpUrl);
+            reject(err);
+          };
+          img.src = tmpUrl;
+        });
+        srcW = drawSrc.naturalWidth || drawSrc.width;
+        srcH = drawSrc.naturalHeight || drawSrc.height;
       } else {
-        selectDocumentInfo(info);
+        srcW = bitmap.width;
+        srcH = bitmap.height;
       }
-      toast('已就绪，可调节上下左右边距并开始打印', 'success');
-    } catch (err) {
-      toast(err.message, 'error');
+
+      if (!srcW || !srcH) return file;
+      const scale = Math.min(1, maxEdge / Math.max(srcW, srcH));
+      const dstW = Math.max(1, Math.round(srcW * scale));
+      const dstH = Math.max(1, Math.round(srcH * scale));
+
+      const canvas = document.createElement('canvas');
+      canvas.width = dstW;
+      canvas.height = dstH;
+      const ctx = canvas.getContext('2d', { alpha: false });
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, dstW, dstH);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(drawSrc, 0, 0, dstW, dstH);
+
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.88));
+      if (!blob || blob.size >= file.size * 0.82) {
+        return file;
+      }
+      const outName = file.name.replace(/\.(png|webp|jpeg|jpg)$/i, '') + '.jpg';
+      return new File([blob], outName, { type: 'image/jpeg', lastModified: file.lastModified });
+    } catch (_) {
+      return file;
     } finally {
-      docInput.value = '';
-      imgInput.value = '';
+      if (bitmap && typeof bitmap.close === 'function') {
+        try { bitmap.close(); } catch (_) {}
+      }
     }
   }
 
-  function selectDocumentInfo(info) {
-    state.docFile = info;
-    state.docPreviewPage = 0;
-    docDropZone.classList.add('hidden');
-    $('#doc-preview-box').classList.remove('hidden');
-    $('#doc-preview-filename').textContent = info.filename;
-    const pageDesc = info.total_pages > 0 ? ` · 共 ${info.total_pages} 页` : ' · 打印时自动转换';
-    $('#doc-preview-fileinfo').textContent = `${formatBytes(info.size)}${pageDesc}`;
-    $('#btn-submit-doc').disabled = false;
-    renderDocPreviewPage();
-    updatePaperPreview('doc');
+  function uploadFileWithProgress(formData, onProgress) {
+    return new Promise((resolve, reject) => {
+      if (state.uploadXhr) {
+        try { state.uploadXhr.abort(); } catch (_) {}
+      }
+      const xhr = new XMLHttpRequest();
+      state.uploadXhr = xhr;
+      xhr.open('POST', '/api/upload', true);
+      xhr.responseType = 'json';
+
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0 && typeof onProgress === 'function') {
+          onProgress(Math.min(100, Math.round((ev.loaded / ev.total) * 100)));
+        }
+      };
+
+      xhr.onload = () => {
+        if (state.uploadXhr === xhr) state.uploadXhr = null;
+        let data = xhr.response;
+        if (!data && xhr.responseText) {
+          try { data = JSON.parse(xhr.responseText); } catch (_) { data = {}; }
+        }
+        data = data || {};
+        if (xhr.status === 401) {
+          $('#login-overlay').classList.remove('hidden');
+          reject(new Error('需要输入访问密码'));
+          return;
+        }
+        if (xhr.status < 200 || xhr.status >= 300) {
+          reject(new Error(data.detail || `上传失败 (${xhr.status})`));
+          return;
+        }
+        resolve(data);
+      };
+
+      xhr.onerror = () => {
+        if (state.uploadXhr === xhr) state.uploadXhr = null;
+        reject(new Error('网络异常，上传中断，请重试'));
+      };
+      xhr.onabort = () => {
+        if (state.uploadXhr === xhr) state.uploadXhr = null;
+        reject(new Error('上传已取消'));
+      };
+
+      xhr.send(formData);
+    });
   }
 
-  function selectImageInfo(info) {
-    state.imgFile = info;
-    imgDropZone.classList.add('hidden');
-    $('#img-preview-box').classList.remove('hidden');
-    $('#img-preview-filename').textContent = info.filename;
-    const dim = info.width && info.height ? ` · ${info.width}×${info.height}px` : '';
-    $('#img-preview-fileinfo').textContent = `${formatBytes(info.size)}${dim}`;
-    $('#btn-submit-img').disabled = false;
-    $('#img-preview-img').src = `/api/preview/${encodeURIComponent(info.saved_name)}?page=0&t=${Date.now()}`;
-    updatePaperPreview('img');
+  function getServerPreviewUrl(savedName, page) {
+    return `/api/preview/${encodeURIComponent(savedName)}?page=${page}`;
   }
 
-  function renderDocPreviewPage() {
-    const info = state.docFile;
+  function prefetchNeighborPages(info, currentPage) {
+    if (!info || !info.saved_name || !info.total_pages || info.total_pages <= 1) return;
+    if (info.type === 'image' && info.total_pages <= 1) return;
+    const candidates = [currentPage + 1, currentPage + 2, currentPage - 1].filter(
+      (p) => p >= 0 && p < info.total_pages
+    );
+    candidates.forEach((p) => {
+      const url = getServerPreviewUrl(info.saved_name, p);
+      if (state.prefetchedPreviews.has(url)) return;
+      state.prefetchedPreviews.add(url);
+      const pre = new Image();
+      pre.decoding = 'async';
+      pre.src = url;
+    });
+  }
+
+  async function handleFileSelected(file) {
+    const overlay = $('#upload-status-overlay');
+    const statusText = $('#upload-status-text');
+    state.isUploading = true;
+    state.prefetchedPreviews.clear();
+    revokeLocalPreviewUrl();
+
+    const isInstantImage = isBrowserPreviewableImage(file);
+    if (isInstantImage) {
+      // 本地图片 0ms 瞬时直出预览，无需等待上传与服务端回传
+      const localUrl = URL.createObjectURL(file);
+      state.localPreviewUrl = localUrl;
+      dropZone.classList.add('hidden');
+      $('#file-preview-box').classList.remove('hidden');
+      $('#btn-clear-file').classList.remove('hidden');
+      $('#preview-filename').textContent = file.name;
+      $('#preview-fileinfo').textContent = `${formatBytes(file.size)} · 上传中...`;
+      $('#preview-placeholder').classList.add('hidden');
+      $('#preview-pager').classList.add('hidden');
+      const imgEl = $('#preview-img');
+      imgEl.classList.remove('hidden');
+      imgEl.src = localUrl;
+      setUniformMargins(10);
+      $('#btn-submit-file').disabled = true;
+    }
+
+    statusText.textContent = isInstantImage && file.size >= 1.5 * 1024 * 1024
+      ? `正在极速优化图片 ${file.name}...`
+      : `正在上传 ${file.name}...`;
+    overlay.classList.remove('hidden');
+
+    try {
+      const uploadFile = isInstantImage ? await optimizeImageForUpload(file) : file;
+      const fd = new FormData();
+      fd.append('file', uploadFile, uploadFile.name);
+
+      const info = await uploadFileWithProgress(fd, (pct) => {
+        if (pct < 100) {
+          statusText.textContent = `正在上传 ${file.name} (${pct}%)...`;
+        } else {
+          statusText.textContent = `正在解析文档与生成预览...`;
+        }
+      });
+
+      state.uploadedFile = info;
+      state.uploadedFile.filename = file.name;
+      state.previewPage = 0;
+
+      dropZone.classList.add('hidden');
+      $('#file-preview-box').classList.remove('hidden');
+      $('#btn-clear-file').classList.remove('hidden');
+      $('#preview-filename').textContent = file.name;
+      const pageDesc = info.total_pages > 0 ? ` · 共 ${info.total_pages} 页` : ' · 打印时自动转换';
+      $('#preview-fileinfo').textContent = `${formatBytes(info.size)}${pageDesc}`;
+      $('#btn-submit-file').disabled = false;
+
+      // 图片默认 10mm 边距，文档（PDF/Office/TXT）默认无边距 (0mm)
+      setUniformMargins(info.type === 'image' ? 10 : 0);
+      renderPreviewPage();
+    } catch (err) {
+      if (isInstantImage && !state.uploadedFile) {
+        revokeLocalPreviewUrl();
+        $('#file-preview-box').classList.add('hidden');
+        $('#btn-clear-file').classList.add('hidden');
+        dropZone.classList.remove('hidden');
+      }
+      if (err && err.message !== '上传已取消') {
+        toast(err.message, 'error', $('.file-stage-wrap'));
+      }
+    } finally {
+      state.isUploading = false;
+      overlay.classList.add('hidden');
+      fileInput.value = '';
+    }
+  }
+
+  function renderPreviewPage() {
+    const info = state.uploadedFile;
     if (!info) return;
-    const imgEl = $('#doc-preview-img');
-    const holder = $('#doc-preview-placeholder');
-    const pager = $('#doc-preview-pager');
+    const imgEl = $('#preview-img');
+    const holder = $('#preview-placeholder');
+    const pager = $('#preview-pager');
 
-    if (info.type === 'office' || info.type === 'unknown') {
+    if (info.previewable === false || info.type === 'unknown') {
       imgEl.classList.add('hidden');
       pager.classList.add('hidden');
       holder.classList.remove('hidden');
-      holder.textContent = '📄 Office 文档已就绪，点击右侧“立即打印文档”后将自动渲染并按边距出纸';
+      holder.textContent = info.type === 'office'
+        ? '本机未检测到 Microsoft Office / WPS / LibreOffice，无法预览此 Office 文档，建议先导出为 PDF 后再打印'
+        : '该文件格式暂不支持直接预览';
       return;
     }
 
     holder.classList.add('hidden');
     imgEl.classList.remove('hidden');
-    imgEl.src = `/api/preview/${encodeURIComponent(info.saved_name)}?page=${state.docPreviewPage}&t=${Date.now()}`;
+
+    if (info.type === 'image' && info.total_pages <= 1 && state.localPreviewUrl) {
+      // 单页普通图片直接使用本地 ObjectURL，零额外网络请求
+      if (imgEl.src !== state.localPreviewUrl) {
+        imgEl.src = state.localPreviewUrl;
+      }
+    } else if (state.previewPage === 0 && info.first_preview) {
+      // 首屏使用上传接口内联返回的预览图，零二次 HTTP 往返
+      imgEl.src = info.first_preview;
+    } else {
+      imgEl.src = getServerPreviewUrl(info.saved_name, state.previewPage);
+    }
 
     if (info.total_pages > 1) {
       pager.classList.remove('hidden');
-      $('#doc-preview-page-label').textContent = `第 ${state.docPreviewPage + 1} / ${info.total_pages} 页`;
-      $('#btn-doc-prev-page').disabled = state.docPreviewPage <= 0;
-      $('#btn-doc-next-page').disabled = state.docPreviewPage >= info.total_pages - 1;
+      $('#preview-page-label').textContent = `第 ${state.previewPage + 1} / ${info.total_pages} 页`;
+      $('#btn-prev-page').disabled = state.previewPage <= 0;
+      $('#btn-next-page').disabled = state.previewPage >= info.total_pages - 1;
+      prefetchNeighborPages(info, state.previewPage);
     } else {
       pager.classList.add('hidden');
     }
   }
 
-  $('#btn-doc-prev-page').addEventListener('click', () => {
-    if (state.docPreviewPage > 0) {
-      state.docPreviewPage -= 1;
-      renderDocPreviewPage();
+  $('#btn-prev-page').addEventListener('click', () => {
+    if (state.previewPage > 0) {
+      state.previewPage -= 1;
+      renderPreviewPage();
     }
   });
-  $('#btn-doc-next-page').addEventListener('click', () => {
-    if (state.docFile && state.docPreviewPage < state.docFile.total_pages - 1) {
-      state.docPreviewPage += 1;
-      renderDocPreviewPage();
+  $('#btn-next-page').addEventListener('click', () => {
+    if (state.uploadedFile && state.previewPage < state.uploadedFile.total_pages - 1) {
+      state.previewPage += 1;
+      renderPreviewPage();
     }
   });
 
-  $('#btn-clear-doc').addEventListener('click', () => {
-    state.docFile = null;
-    $('#doc-preview-box').classList.add('hidden');
-    docDropZone.classList.remove('hidden');
-    $('#btn-submit-doc').disabled = true;
-    $('#doc-pages').value = '';
+  $('#btn-clear-file').addEventListener('click', () => {
+    if (state.uploadXhr) {
+      try { state.uploadXhr.abort(); } catch (_) {}
+    }
+    revokeLocalPreviewUrl();
+    state.prefetchedPreviews.clear();
+    state.uploadedFile = null;
+    $('#file-preview-box').classList.add('hidden');
+    $('#btn-clear-file').classList.add('hidden');
+    dropZone.classList.remove('hidden');
+    $('#btn-submit-file').disabled = true;
+    $('#file-pages').value = '';
+    setUniformMargins(0);
   });
 
-  $('#btn-clear-img').addEventListener('click', () => {
-    state.imgFile = null;
-    $('#img-preview-box').classList.add('hidden');
-    imgDropZone.classList.remove('hidden');
-    $('#btn-submit-img').disabled = true;
+  $$('.stepper-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const input = $('#file-copies');
+      const next = Math.max(1, Math.min(99, (parseInt(input.value, 10) || 1) + parseInt(btn.dataset.step, 10)));
+      input.value = String(next);
+    });
   });
 
-  async function loadRecentDocuments() {
-    try {
-      const data = await apiFetch('/api/recent-documents');
-      const docs = data.documents || [];
-      const container = $('#recent-docs-list');
-      if (docs.length === 0) {
-        container.innerHTML = '<div class="muted small">暂无最近文档记录</div>';
-        return;
-      }
-      container.innerHTML = '';
-      docs.forEach((doc) => {
-        const el = document.createElement('div');
-        el.className = 'recent-item';
-        const ext = (doc.filename.split('.').pop() || '').toLowerCase();
-        const isOffice = ['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'rtf'].includes(ext);
-        el.innerHTML = `
-          <div>
-            <div class="recent-name">📄 ${escapeHtml(doc.filename)}</div>
-            <div class="muted small">${formatBytes(doc.size)} · ${escapeHtml(doc.last_printed_at)}</div>
-          </div>
-          <span class="btn btn-ghost btn-sm">选择</span>
-        `;
-        el.addEventListener('click', () => {
-          selectDocumentInfo({
-            saved_name: doc.saved_name,
-            filename: doc.filename,
-            size: doc.size,
-            total_pages: doc.total_pages || 1,
-            type: isOffice ? 'office' : (ext === 'pdf' ? 'pdf' : 'text'),
-          });
-          toast(`已载入最近文档：${doc.filename}`, 'success');
-        });
-        container.appendChild(el);
-      });
-    } catch (_) {}
-  }
-
-  $('#btn-refresh-recent').addEventListener('click', () => loadRecentDocuments());
-
-  // 提交文档打印
-  $('#doc-print-form').addEventListener('submit', async (e) => {
+  $('#file-print-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    if (!state.docFile) {
-      toast('请先选择文档', 'error');
+    const btn = $('#btn-submit-file');
+    if (!state.uploadedFile) {
+      toast('请先选择文件', 'error', btn);
       return;
     }
-    await submitPrintJob('doc', state.docFile, 'document');
-  });
-
-  // 提交图片打印
-  $('#img-print-form').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    if (!state.imgFile) {
-      toast('请先选择图片', 'error');
-      return;
-    }
-    await submitPrintJob('img', state.imgFile, 'image');
-  });
-
-  async function submitPrintJob(scope, fileInfo, mediaType) {
-    const btn = $(`#btn-submit-${scope}`);
     btn.disabled = true;
     const origText = btn.textContent;
-    btn.textContent = '⏳ 正在提交打印任务...';
+    btn.textContent = '正在提交任务...';
 
     try {
-      const m = getScopeMargins(scope);
+      const m = getMargins();
       const fd = new FormData();
-      fd.append('saved_name', fileInfo.saved_name);
-      fd.append('filename', fileInfo.filename);
-      fd.append('media_type', mediaType);
-      fd.append('printer', $(`#${scope}-printer`).value);
-      fd.append('copies', $(`#${scope}-copies`).value);
-      fd.append('page_range', scope === 'doc' ? $('#doc-pages').value.trim() : '');
-      fd.append('orientation', $(`#${scope}-orientation`).value);
-      fd.append('fit_mode', $(`#${scope}-fit`).value);
-      fd.append('grayscale', $(`#${scope}-grayscale`).checked ? 'true' : 'false');
-      fd.append('dpi', $(`#${scope}-dpi`).value);
+      fd.append('saved_name', state.uploadedFile.saved_name);
+      fd.append('filename', state.uploadedFile.filename);
+      fd.append('printer', $('#file-printer').value);
+      fd.append('copies', $('#file-copies').value);
+      fd.append('page_range', $('#file-pages').value.trim());
+      fd.append('orientation', $('#file-orientation').value);
+      fd.append('fit_mode', $('#file-fit').value);
+      fd.append('grayscale', $('#file-grayscale').checked ? 'true' : 'false');
+      fd.append('dpi', $('#file-dpi').value);
       fd.append('margin_top', String(m.top));
       fd.append('margin_bottom', String(m.bottom));
       fd.append('margin_left', String(m.left));
       fd.append('margin_right', String(m.right));
-      fd.append('source', state.isWindowsLocal ? 'windows_desktop' : 'web');
 
       await apiFetch('/api/print/file', { method: 'POST', body: fd });
-      toast('已加入打印队列，即将开始出纸！', 'success');
-      await Promise.all([loadJobs(), loadRecentDocuments()]);
+      toast('已加入打印队列，即将开始出纸', 'success', btn);
+      await loadJobs();
     } catch (err) {
-      toast(err.message, 'error');
+      toast(err.message, 'error', btn);
     } finally {
-      btn.disabled = !(scope === 'doc' ? state.docFile : state.imgFile);
+      btn.disabled = !state.uploadedFile;
       btn.textContent = origText;
     }
+  });
+
+  // ==================== 文字便签预览与打印 ====================
+
+  function clearNotePreviewCache() {
+    state.notePreviewCache.forEach((entry) => {
+      if (entry && entry.url) URL.revokeObjectURL(entry.url);
+    });
+    state.notePreviewCache.clear();
   }
+
+  function resetNotePreview(hintText = '在左侧输入正文内容后，这里将实时生成标准 A4 打印预览') {
+    if (state.notePreviewAbort) {
+      state.notePreviewAbort.abort();
+      state.notePreviewAbort = null;
+    }
+    clearNotePreviewCache();
+    state.notePreviewPage = 0;
+    state.noteTotalPages = 0;
+    $('#note-preview-img').classList.add('hidden');
+    $('#note-preview-img').removeAttribute('src');
+    $('#note-preview-placeholder').textContent = hintText;
+    $('#note-preview-placeholder').classList.remove('hidden');
+    $('#note-preview-pager').classList.add('hidden');
+    const badge = $('#note-preview-badge');
+    badge.className = 'status-pill pill-muted';
+    badge.textContent = '未输入内容';
+  }
+
+  function applyNotePreviewView(url, curPage, totalPages) {
+    state.noteTotalPages = totalPages;
+    state.notePreviewPage = curPage;
+
+    const imgEl = $('#note-preview-img');
+    imgEl.src = url;
+    imgEl.classList.remove('hidden');
+    $('#note-preview-placeholder').classList.add('hidden');
+
+    const badge = $('#note-preview-badge');
+    badge.className = 'status-pill pill-ok';
+    badge.textContent = `A4 · 共 ${totalPages} 页`;
+
+    const pager = $('#note-preview-pager');
+    if (totalPages > 1) {
+      pager.classList.remove('hidden');
+      $('#note-preview-page-label').textContent = `第 ${curPage + 1} / ${totalPages} 页`;
+      $('#btn-note-prev').disabled = curPage <= 0;
+      $('#btn-note-next').disabled = curPage >= totalPages - 1;
+    } else {
+      pager.classList.add('hidden');
+    }
+  }
+
+  async function renderNotePreview() {
+    const text = $('#note-text').value;
+    if (!text.trim()) {
+      resetNotePreview();
+      return;
+    }
+
+    const title = $('#note-title').value.trim();
+    const fontSize = parseInt($('#note-fontsize').value, 10) || 12;
+    const reqPage = state.notePreviewPage;
+    const cacheKey = `${title}\u0000${fontSize}\u0000${reqPage}\u0000${text}`;
+    const cached = state.notePreviewCache.get(cacheKey);
+    if (cached) {
+      applyNotePreviewView(cached.url, cached.curPage, cached.totalPages);
+      return;
+    }
+
+    if (state.notePreviewAbort) {
+      state.notePreviewAbort.abort();
+    }
+    const controller = new AbortController();
+    state.notePreviewAbort = controller;
+
+    const badge = $('#note-preview-badge');
+    badge.className = 'status-pill pill-busy';
+    badge.textContent = '渲染预览中...';
+
+    try {
+      const res = await fetch('/api/preview/text', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title,
+          text,
+          font_size: fontSize,
+          page: reqPage,
+        }),
+        signal: controller.signal,
+      });
+
+      if (res.status === 401) {
+        $('#login-overlay').classList.remove('hidden');
+        return;
+      }
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        throw new Error(d.detail || '生成预览失败');
+      }
+
+      const totalPages = Math.max(1, parseInt(res.headers.get('X-Total-Pages') || '1', 10));
+      const curPage = Math.max(0, Math.min(parseInt(res.headers.get('X-Current-Page') || '0', 10), totalPages - 1));
+      const blob = await res.blob();
+      if (controller.signal.aborted) return;
+
+      const url = URL.createObjectURL(blob);
+      state.notePreviewCache.set(cacheKey, { url, curPage, totalPages });
+      if (state.notePreviewCache.size > 16) {
+        const oldestKey = state.notePreviewCache.keys().next().value;
+        const oldest = state.notePreviewCache.get(oldestKey);
+        if (oldest && oldest.url) URL.revokeObjectURL(oldest.url);
+        state.notePreviewCache.delete(oldestKey);
+      }
+
+      applyNotePreviewView(url, curPage, totalPages);
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      badge.className = 'status-pill pill-warn';
+      badge.textContent = '预览失败';
+      toast(err.message || '生成预览失败', 'error', badge);
+    }
+  }
+
+  function scheduleNotePreview(resetPage = false) {
+    if (resetPage) state.notePreviewPage = 0;
+    if (state.notePreviewTimer) clearTimeout(state.notePreviewTimer);
+    if (!$('#note-text').value.trim()) {
+      resetNotePreview();
+      return;
+    }
+    state.notePreviewTimer = setTimeout(() => {
+      renderNotePreview();
+    }, 260);
+  }
+
+  ['#note-title', '#note-text'].forEach((sel) => {
+    $(sel).addEventListener('input', () => scheduleNotePreview(false));
+  });
+  $('#note-fontsize').addEventListener('change', () => scheduleNotePreview(true));
+
+  $('#btn-note-prev').addEventListener('click', () => {
+    if (state.notePreviewPage > 0) {
+      state.notePreviewPage -= 1;
+      renderNotePreview();
+    }
+  });
+  $('#btn-note-next').addEventListener('click', () => {
+    if (state.notePreviewPage < state.noteTotalPages - 1) {
+      state.notePreviewPage += 1;
+      renderNotePreview();
+    }
+  });
+
+  $('#note-print-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = $('#btn-submit-note');
+    btn.disabled = true;
+    try {
+      await apiFetch('/api/print/text', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: $('#note-title').value.trim() || '快速便签',
+          text: $('#note-text').value,
+          printer: $('#note-printer').value,
+          font_size: parseInt($('#note-fontsize').value, 10) || 12,
+          copies: parseInt($('#note-copies').value, 10) || 1,
+          grayscale: true,
+        }),
+      });
+      toast('便签已提交打印', 'success', btn);
+      await loadJobs();
+    } catch (err) {
+      toast(err.message, 'error', btn);
+    } finally {
+      btn.disabled = false;
+    }
+  });
 
   // ==================== 任务队列 ====================
 
@@ -654,10 +1294,14 @@
     return `<span class="status-pill ${cls}">${text}</span>`;
   }
 
-  async function loadJobs() {
-    const data = await apiFetch('/api/jobs');
-    const jobs = data.jobs || [];
+  function applyJobs(jobs) {
     const activeCount = jobs.filter((j) => j.status === 'queued' || j.status === 'printing').length;
+    const prevActive = state.hasActiveJobs;
+    state.hasActiveJobs = activeCount > 0;
+    if (prevActive !== state.hasActiveJobs) {
+      startAutoRefresh();
+    }
+
     const badge = $('#queue-count');
     badge.textContent = String(activeCount);
     badge.classList.toggle('hidden', activeCount === 0);
@@ -672,28 +1316,22 @@
     jobs.forEach((job) => {
       const item = document.createElement('div');
       item.className = 'job-item';
-      const typeTag = job.media_type === 'image' ? '🖼️ 图片' : '📄 文档';
       const pageInfo = job.printed_pages ? ` · 实打 ${job.printed_pages} 页` : '';
       const rangeInfo = job.page_range ? ` · 页码 ${job.page_range}` : '';
-      const marginInfo =
-        job.margin_top !== undefined
-          ? ` · 边距 上${job.margin_top}/下${job.margin_bottom}/左${job.margin_left}/右${job.margin_right}mm`
-          : '';
       item.innerHTML = `
         <div class="job-info">
           <div class="job-title">
-            <span class="status-pill pill-info">${typeTag}</span>
             <span>${escapeHtml(job.filename)}</span>
             ${statusBadge(job.status)}
           </div>
           <div class="job-meta">
-            打印机：${escapeHtml(job.printer)} · ${job.copies} 份${rangeInfo}${marginInfo}${pageInfo} · ${job.created_at}
+            打印机：${escapeHtml(job.printer)} · ${job.copies} 份${rangeInfo}${pageInfo} · ${job.created_at}
           </div>
           ${job.error ? `<div class="job-error">错误：${escapeHtml(job.error)}</div>` : ''}
         </div>
         <div class="job-actions">
-          ${job.can_reprint ? `<button class="btn btn-ghost btn-sm btn-reprint">重打</button>` : ''}
-          <button class="btn btn-danger-ghost btn-sm btn-del">删除</button>
+          ${job.can_reprint ? `<button type="button" class="btn btn-ghost btn-sm btn-reprint">重打</button>` : ''}
+          <button type="button" class="btn btn-danger-ghost btn-sm btn-del">删除</button>
         </div>
       `;
 
@@ -702,20 +1340,21 @@
         reprintBtn.addEventListener('click', async () => {
           try {
             await apiFetch(`/api/jobs/${job.id}/reprint`, { method: 'POST' });
-            toast('已提交重新打印', 'success');
+            toast('已提交重新打印', 'success', reprintBtn);
             loadJobs();
           } catch (err) {
-            toast(err.message, 'error');
+            toast(err.message, 'error', reprintBtn);
           }
         });
       }
 
-      item.querySelector('.btn-del').addEventListener('click', async () => {
+      const delBtn = item.querySelector('.btn-del');
+      delBtn.addEventListener('click', async () => {
         try {
           await apiFetch(`/api/jobs/${job.id}`, { method: 'DELETE' });
           loadJobs();
         } catch (err) {
-          toast(err.message, 'error');
+          toast(err.message, 'error', delBtn);
         }
       });
 
@@ -723,132 +1362,88 @@
     });
   }
 
-  $('#btn-refresh-jobs').addEventListener('click', () => loadJobs());
-  $('#btn-clear-jobs').addEventListener('click', async () => {
+  async function loadJobs() {
+    const data = await apiFetch('/api/jobs');
+    applyJobs(data.jobs || []);
+  }
+
+  $('#btn-clear-jobs').addEventListener('click', async (e) => {
+    const anchor = e.currentTarget;
     try {
       await apiFetch('/api/jobs', { method: 'DELETE' });
-      toast('已清空历史记录', 'success');
+      toast('已清空历史记录', 'success', anchor);
       loadJobs();
     } catch (err) {
-      toast(err.message, 'error');
+      toast(err.message, 'error', anchor);
     }
   });
 
-  function startJobsPolling() {
+  function startAutoRefresh() {
     if (state.jobsTimer) clearInterval(state.jobsTimer);
+    if (state.printersTimer) clearInterval(state.printersTimer);
+
+    // 智能动态轮询：有活跃任务或在队列页时 3 秒刷新，空闲时放宽至 12 秒，上传期间自动暂停不抢带宽
+    const jobsInterval = (state.hasActiveJobs || state.activeTab === 'queue') ? 3000 : 12000;
     state.jobsTimer = setInterval(() => {
-      if (!document.hidden && $('#login-overlay').classList.contains('hidden')) {
+      if (!document.hidden && !state.isUploading && $('#login-overlay').classList.contains('hidden')) {
         loadJobs().catch(() => {});
-        apiFetch('/api/account/status')
-          .then((acc) => updateAccountUI(acc))
-          .catch(() => {});
       }
-    }, 4000);
+    }, jobsInterval);
+
+    // 打印机状态：15 秒静默刷新一次（点击顶部胶囊可随时强制刷新）
+    state.printersTimer = setInterval(() => {
+      if (!document.hidden && !state.isUploading && $('#login-overlay').classList.contains('hidden')) {
+        loadPrinters().catch(() => {});
+      }
+    }, 15000);
   }
 
-  // ==================== 账号绑定与解除绑定 ====================
-
-  async function doAccountBind(mode) {
-    const username = $('#acc-username').value.trim();
-    const password = $('#acc-password').value;
-    const cloudUrl = $('#acc-cloud-url').value.trim();
-    const deviceName = $('#acc-device-name').value.trim();
-
-    if (username.length < 2 || password.length < 4) {
-      toast('请输入至少 2 位账号名与 4 位密码', 'error');
-      return;
-    }
-
-    try {
-      const res = await apiFetch('/api/account/bind', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mode,
-          username,
-          password,
-          cloud_server_url: cloudUrl,
-          device_name: deviceName,
-        }),
-      });
-      $('#acc-password').value = '';
-      updateAccountUI(res.status);
-      toast(mode === 'register' ? '注册并绑定 ForinPrint 账号成功！' : '绑定 ForinPrint 账号成功！', 'success');
-    } catch (err) {
-      toast(err.message, 'error');
-    }
-  }
-
-  $('#account-bind-form').addEventListener('submit', (e) => {
-    e.preventDefault();
-    doAccountBind('login');
-  });
-
-  $('#btn-bind-register').addEventListener('click', () => {
-    doAccountBind('register');
-  });
-
-  $('#btn-unbind').addEventListener('click', async () => {
-    try {
-      const res = await apiFetch('/api/account/unbind', { method: 'POST' });
-      updateAccountUI(res.status);
-      toast('已解除账号绑定', 'success');
-    } catch (err) {
-      toast(err.message, 'error');
+  // 页面从后台切回前台时立即静默刷新一次打印机与任务状态
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && $('#login-overlay').classList.contains('hidden')) {
+      loadPrinters().catch(() => {});
+      loadJobs().catch(() => {});
     }
   });
 
-  // ==================== 打印与 Windows 系统设置 ====================
+  // ==================== 服务配置表单 ====================
 
   $('#settings-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const payload = {
-      device_name: $('#acc-device-name').value.trim() || undefined,
       default_printer: $('#set-default-printer').value,
       default_dpi: parseInt($('#set-default-dpi').value, 10) || 300,
       default_grayscale: $('#set-default-grayscale').checked,
-      default_margin_top_mm: clampMargin($('#set-margin-top').value),
-      default_margin_bottom_mm: clampMargin($('#set-margin-bottom').value),
-      default_margin_left_mm: clampMargin($('#set-margin-left').value),
-      default_margin_right_mm: clampMargin($('#set-margin-right').value),
-      lan_discovery_enabled: $('#set-lan-discovery').checked,
       watch_folder_enabled: $('#set-watch-enabled').checked,
       watch_folder_path: $('#set-watch-path').value.trim(),
+      public_url: $('#set-public-url').value.trim(),
     };
+    const rawPin = $('#set-pin').value.trim();
+    if (rawPin === 'CLEAR') {
+      payload.pin = '';
+    } else if (rawPin) {
+      payload.pin = rawPin;
+    }
+    const rawToken = $('#set-cf-token').value.trim();
+    if (rawToken === 'CLEAR') {
+      payload.cloudflared_token = '';
+    } else if (rawToken) {
+      payload.cloudflared_token = rawToken;
+    }
 
+    const saveBtn = $('#settings-form button[type="submit"]');
     try {
       await apiFetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      toast('打印设置已保存生效', 'success');
+      $('#set-pin').value = '';
+      $('#set-cf-token').value = '';
+      toast('配置已保存生效', 'success', saveBtn);
       await loadAllData();
     } catch (err) {
-      toast(err.message, 'error');
-    }
-  });
-
-  $('#set-win-autostart').addEventListener('change', async (e) => {
-    try {
-      await apiFetch('/api/system/autostart', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: e.target.checked }),
-      });
-      toast(e.target.checked ? '已开启 Windows 开机自启' : '已取消开机自启', 'success');
-    } catch (err) {
-      e.target.checked = !e.target.checked;
-      toast(err.message, 'error');
-    }
-  });
-
-  $('#btn-win-firewall').addEventListener('click', async () => {
-    try {
-      const res = await apiFetch('/api/system/firewall', { method: 'POST' });
-      toast(res.message || '已触发防火墙放行', 'success');
-    } catch (err) {
-      toast(err.message, 'error');
+      toast(err.message, 'error', saveBtn);
     }
   });
 

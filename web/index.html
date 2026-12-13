@@ -6,29 +6,25 @@
   <meta name="theme-color" content="#2563eb" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-  <title>ForinPrint - 跨平台打印助手</title>
+  <title>ForinPrint - 跨平台远程打印</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <!-- 账号登录遮罩（远程访问且主机已绑定账号时触发） -->
+  <!-- 登录验证遮罩（仅远端开启 PIN 密码时显示，本机始终免密） -->
   <div id="login-overlay" class="overlay hidden">
     <div class="login-card">
-      <div class="brand-icon-lg">🖨️</div>
-      <h2>登录 ForinPrint</h2>
-      <p id="login-subtitle" class="muted">请输入与此打印主机绑定的 ForinPrint 账号</p>
+      <img src="/static/icon.svg" alt="ForinPrint" class="login-logo" />
+      <h2>ForinPrint 远程打印</h2>
+      <p class="muted">此打印服务已开启密码保护，请输入访问密码</p>
       <form id="login-form">
-        <input id="login-username" type="text" placeholder="ForinPrint 账号" autocomplete="username" />
-        <input id="login-password" type="password" placeholder="密码" autocomplete="current-password" required />
-        <button type="submit" class="btn btn-primary btn-block">登录连接</button>
+        <input id="login-pin" type="password" inputmode="text" placeholder="请输入访问密码 (PIN)" autocomplete="current-password" required />
+        <button type="submit" class="btn btn-primary btn-block">解锁进入</button>
       </form>
       <div id="login-error" class="error-text hidden"></div>
     </div>
   </div>
-
-  <!-- Toast 消息提示 -->
-  <div id="toast-container" class="toast-container"></div>
 
   <!-- 主应用界面 -->
   <div class="app-shell">
@@ -38,333 +34,294 @@
           <img src="/static/icon.svg" alt="ForinPrint" class="brand-logo" />
           <div>
             <h1>ForinPrint</h1>
-            <div id="host-subtitle" class="subtitle">正在连接打印服务...</div>
+            <div id="host-subtitle" class="subtitle">正在连接打印主机...</div>
           </div>
         </div>
         <div class="topbar-actions">
-          <span id="account-pill" class="status-pill pill-muted">未绑定账号</span>
-          <span id="printer-badge" class="status-pill pill-muted">检测打印机中</span>
-          <button id="btn-refresh-all" class="btn btn-ghost btn-sm" title="刷新状态">↻ 刷新</button>
+          <button id="printer-badge" type="button" class="status-pill status-badge-btn pill-muted" title="系统自动刷新状态，点击可立即检查">
+            <span class="status-dot"></span>
+            <span id="printer-badge-text">检测打印机中</span>
+          </button>
         </div>
       </div>
     </header>
 
     <!-- 导航栏 -->
     <nav class="tabbar">
-      <div class="tabbar-inner">
-        <button class="tab-btn active" data-tab="document">📄 文档打印</button>
-        <button class="tab-btn" data-tab="image">🖼️ 图片打印</button>
-        <button class="tab-btn" data-tab="queue">📋 任务队列 <span id="queue-count" class="badge hidden">0</span></button>
-        <button class="tab-btn" data-tab="settings">⚙️ 账号与设置</button>
+      <div id="tabbar-inner" class="tabbar-inner remote-tabs">
+        <button class="tab-btn active" data-tab="file">文件打印</button>
+        <button class="tab-btn" data-tab="note">文字便签</button>
+        <button class="tab-btn" data-tab="queue">任务队列 <span id="queue-count" class="badge hidden">0</span></button>
+        <button id="tab-btn-settings" class="tab-btn hidden" data-tab="settings">扫码与设置</button>
       </div>
     </nav>
 
+    <!-- 防火墙未放行提醒横幅（仅本机 Windows 检测未放行时显示） -->
+    <div id="firewall-banner" class="banner-wrap hidden">
+      <div class="alert-banner">
+        <div class="alert-banner-text">
+          <strong>Windows 防火墙尚未放行 <span id="banner-port">8899</span> 端口</strong>
+          <span>手机或局域网其他电脑可能无法访问本服务，点击右侧按钮可一键完成放行。</span>
+        </div>
+        <button id="btn-banner-firewall" type="button" class="btn btn-primary btn-sm">一键放行防火墙</button>
+      </div>
+    </div>
+
     <main class="main-content">
-      <!-- ==================== 标签1：文档打印 ==================== -->
-      <section id="tab-document" class="tab-panel active">
+      <!-- ==================== 标签 1：文件打印 ==================== -->
+      <section id="tab-file" class="tab-panel active">
         <div class="grid-2col">
-          <!-- 左侧：文档选择、最近文档与边距预览 -->
+          <!-- 左侧：文件选择与 A4 边距可视化预览 -->
           <div class="card">
             <div class="card-header">
-              <h3>1. 选择要打印的文档</h3>
-              <span class="hint">支持 PDF / Word / Excel / PPT / TXT</span>
+              <div>
+                <h3>选择文件并预览</h3>
+                <span class="hint">支持 PDF / 图片 / Word / Excel / PPT / TXT</span>
+              </div>
+              <button id="btn-clear-file" type="button" class="btn btn-ghost btn-sm hidden">重新选择</button>
             </div>
 
-            <div id="doc-drop-zone" class="drop-zone">
-              <input id="doc-file-input" type="file" hidden accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.rtf,.txt,.md,.csv" />
-              <div class="drop-icon">📄</div>
-              <div class="drop-title">点击选择文档，或将文档拖到这里</div>
-              <div class="drop-desc">支持 PDF、Office 文档与纯文本，最大支持 50MB</div>
-            </div>
-
-            <!-- 文档预览区（含实时四边边距可视化 A4 纸张模拟） -->
-            <div id="doc-preview-box" class="preview-box hidden">
-              <div class="file-meta">
-                <div>
-                  <div id="doc-preview-filename" class="file-name"></div>
-                  <div id="doc-preview-fileinfo" class="muted small"></div>
+            <div class="file-stage-wrap">
+              <div id="upload-status-overlay" class="upload-status-overlay hidden" role="status" aria-live="polite">
+                <div class="upload-status-pill">
+                  <span class="upload-spinner"></span>
+                  <span id="upload-status-text">正在上传并解析...</span>
                 </div>
-                <button id="btn-clear-doc" type="button" class="btn btn-ghost btn-sm">重新选择</button>
               </div>
 
-              <div class="paper-stage">
-                <div id="doc-paper-sheet" class="paper-sheet">
-                  <div id="doc-margin-frame" class="paper-margin-frame">
-                    <img id="doc-preview-img" alt="文档预览" class="paper-content-img hidden" />
-                    <div id="doc-preview-placeholder" class="preview-placeholder hidden"></div>
+              <div id="drop-zone" class="drop-zone">
+                <input id="file-input" type="file" hidden accept=".pdf,.jpg,.jpeg,.png,.bmp,.webp,.gif,.tif,.tiff,.txt,.md,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.rtf" />
+                <div class="drop-icon-wrap">
+                  <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                    <polyline points="17 8 12 3 7 8"/>
+                    <line x1="12" y1="3" x2="12" y2="15"/>
+                  </svg>
+                </div>
+                <div class="drop-title">点击选择文件，或直接拖拽到此处</div>
+                <div class="drop-desc">手机 / Mac / Windows 均无需安装打印机驱动，单文件最大 50 MB</div>
+              </div>
+
+              <div id="file-preview-box" class="preview-box hidden">
+                <div class="file-meta">
+                  <div>
+                    <div id="preview-filename" class="file-name"></div>
+                    <div id="preview-fileinfo" class="muted small"></div>
+                  </div>
+                  <span id="preview-margin-tag" class="status-pill pill-muted">无边距</span>
+                </div>
+
+                <div class="a4-stage">
+                  <div id="a4-sheet" class="a4-sheet">
+                    <div id="a4-content" class="a4-content">
+                      <img id="preview-img" alt="文档预览" class="preview-img hidden" />
+                      <div id="preview-placeholder" class="preview-placeholder hidden"></div>
+                    </div>
                   </div>
                 </div>
-              </div>
-              <div id="doc-margin-readout" class="margin-readout muted small"></div>
 
-              <div id="doc-preview-pager" class="preview-pager hidden">
-                <button id="btn-doc-prev-page" type="button" class="btn btn-ghost btn-sm">◀ 上一页</button>
-                <span id="doc-preview-page-label" class="muted small">第 1 / 1 页</span>
-                <button id="btn-doc-next-page" type="button" class="btn btn-ghost btn-sm">下一页 ▶</button>
-              </div>
-            </div>
-
-            <!-- 最近文档快捷列表 -->
-            <div class="recent-section">
-              <div class="recent-header">
-                <span>🕒 最近文档</span>
-                <button id="btn-refresh-recent" type="button" class="btn-link">刷新</button>
-              </div>
-              <div id="recent-docs-list" class="recent-list">
-                <div class="muted small">暂无最近文档记录</div>
+                <div id="preview-pager" class="preview-pager hidden">
+                  <button id="btn-prev-page" type="button" class="btn btn-ghost btn-sm">上一页</button>
+                  <span id="preview-page-label" class="muted small">第 1 / 1 页</span>
+                  <button id="btn-next-page" type="button" class="btn btn-ghost btn-sm">下一页</button>
+                </div>
               </div>
             </div>
           </div>
 
-          <!-- 右侧：文档打印参数与四边独立边距设置 -->
+          <!-- 右侧：打印参数设置 -->
           <div class="card">
             <div class="card-header">
-              <h3>2. 文档打印设置</h3>
+              <h3>打印参数</h3>
             </div>
 
-            <form id="doc-print-form" class="form-stack">
+            <form id="file-print-form" class="form-stack">
               <div class="form-group">
-                <label for="doc-printer">目标打印机</label>
-                <select id="doc-printer" required></select>
+                <label for="file-printer">目标打印机</label>
+                <select id="file-printer" required></select>
               </div>
 
               <div class="form-row-2">
                 <div class="form-group">
-                  <label for="doc-copies">打印份数</label>
+                  <label for="file-copies">打印份数</label>
                   <div class="stepper">
-                    <button type="button" class="stepper-btn" data-target="doc-copies" data-step="-1">−</button>
-                    <input id="doc-copies" type="number" min="1" max="99" value="1" />
-                    <button type="button" class="stepper-btn" data-target="doc-copies" data-step="1">+</button>
+                    <button type="button" class="stepper-btn" data-step="-1">−</button>
+                    <input id="file-copies" type="number" min="1" max="99" value="1" />
+                    <button type="button" class="stepper-btn" data-step="1">+</button>
                   </div>
                 </div>
+
                 <div class="form-group">
-                  <label for="doc-pages">页码范围（选填）</label>
-                  <input id="doc-pages" type="text" placeholder="全部，或如 1-3, 5" />
+                  <label for="file-pages">页码范围（选填）</label>
+                  <input id="file-pages" type="text" placeholder="全部，或如 1-3, 5" />
                 </div>
               </div>
 
               <div class="form-row-2">
                 <div class="form-group">
-                  <label for="doc-orientation">纸张方向</label>
-                  <select id="doc-orientation">
+                  <label for="file-orientation">纸张方向</label>
+                  <select id="file-orientation">
                     <option value="auto" selected>自动适配（推荐）</option>
                     <option value="portrait">强制纵向</option>
                     <option value="landscape">强制横向</option>
                   </select>
                 </div>
+
                 <div class="form-group">
-                  <label for="doc-fit">缩放模式</label>
-                  <select id="doc-fit">
-                    <option value="fit" selected>完整适应边距区域</option>
-                    <option value="fill">铺满边距区域</option>
+                  <label for="file-fit">缩放模式</label>
+                  <select id="file-fit">
+                    <option value="fit" selected>缩放至打印区域</option>
+                    <option value="fill">铺满打印区域（居中裁切）</option>
                   </select>
                 </div>
               </div>
 
-              <!-- 四边独立边距面板 -->
-              <div class="margin-panel" data-scope="doc">
-                <div class="margin-panel-header">
-                  <span>📐 纸张边距设置 (mm，上下左右独立)</span>
-                  <label class="inline-check">
-                    <input id="doc-margin-sync" type="checkbox" />
-                    <span>四边同步</span>
-                  </label>
+              <!-- 纸张边距预设与自定义展开 -->
+              <div class="form-group">
+                <div class="label-row">
+                  <label>纸张边距 (mm)</label>
+                  <button id="btn-toggle-margins" type="button" class="link-btn">自定义四边 ▾</button>
                 </div>
-                <div class="margin-presets">
-                  <button type="button" class="chip-btn" data-scope="doc" data-preset="0">无边距 0</button>
-                  <button type="button" class="chip-btn" data-scope="doc" data-preset="5">窄 5mm</button>
-                  <button type="button" class="chip-btn" data-scope="doc" data-preset="10">标准 10mm</button>
-                  <button type="button" class="chip-btn" data-scope="doc" data-preset="20">宽 20mm</button>
+                <div class="preset-group">
+                  <button type="button" class="preset-btn active" data-margin="0">无边距</button>
+                  <button type="button" class="preset-btn" data-margin="5">窄 5mm</button>
+                  <button type="button" class="preset-btn" data-margin="10">标准 10mm</button>
+                  <button type="button" class="preset-btn" data-margin="15">宽 15mm</button>
                 </div>
-                <div class="margin-grid">
-                  <div class="margin-field">
-                    <label for="doc-margin-top">上边距 (mm)</label>
-                    <input id="doc-margin-top" type="number" min="0" max="80" step="0.5" value="10" />
+                <div id="custom-margins" class="margin-grid hidden">
+                  <div class="mini-field">
+                    <span>上</span>
+                    <input id="margin-top" type="number" min="0" max="80" step="0.5" value="0" />
                   </div>
-                  <div class="margin-field">
-                    <label for="doc-margin-bottom">下边距 (mm)</label>
-                    <input id="doc-margin-bottom" type="number" min="0" max="80" step="0.5" value="10" />
+                  <div class="mini-field">
+                    <span>下</span>
+                    <input id="margin-bottom" type="number" min="0" max="80" step="0.5" value="0" />
                   </div>
-                  <div class="margin-field">
-                    <label for="doc-margin-left">左边距 (mm)</label>
-                    <input id="doc-margin-left" type="number" min="0" max="80" step="0.5" value="10" />
+                  <div class="mini-field">
+                    <span>左</span>
+                    <input id="margin-left" type="number" min="0" max="80" step="0.5" value="0" />
                   </div>
-                  <div class="margin-field">
-                    <label for="doc-margin-right">右边距 (mm)</label>
-                    <input id="doc-margin-right" type="number" min="0" max="80" step="0.5" value="10" />
+                  <div class="mini-field">
+                    <span>右</span>
+                    <input id="margin-right" type="number" min="0" max="80" step="0.5" value="0" />
                   </div>
                 </div>
               </div>
 
               <div class="form-row-2">
                 <div class="form-group">
-                  <label for="doc-dpi">渲染清晰度</label>
-                  <select id="doc-dpi">
+                  <label for="file-dpi">渲染清晰度</label>
+                  <select id="file-dpi">
                     <option value="150">150 DPI（快速草稿）</option>
-                    <option value="300" selected>300 DPI（标准高清，推荐）</option>
+                    <option value="300" selected>300 DPI（标准高清）</option>
                     <option value="600">600 DPI（精细图纸）</option>
                   </select>
                 </div>
+
                 <div class="form-group checkbox-align">
                   <label class="switch-label">
-                    <input id="doc-grayscale" type="checkbox" checked />
-                    <span>黑白优化（黑白激光机推荐）</span>
+                    <input id="file-grayscale" type="checkbox" checked />
+                    <span>黑白优化（激光机推荐）</span>
                   </label>
                 </div>
               </div>
 
-              <button id="btn-submit-doc" type="submit" class="btn btn-primary btn-lg btn-block" disabled>
-                🖨️ 立即打印文档
+              <button id="btn-submit-file" type="submit" class="btn btn-primary btn-lg btn-block" disabled>
+                立即打印
               </button>
             </form>
           </div>
         </div>
       </section>
 
-      <!-- ==================== 标签2：图片打印 ==================== -->
-      <section id="tab-image" class="tab-panel">
+      <!-- ==================== 标签 2：文字便签 ==================== -->
+      <section id="tab-note" class="tab-panel">
         <div class="grid-2col">
-          <!-- 左侧：图片选择与 A4 边距可视化预览 -->
+          <!-- 左侧：编辑便签内容 -->
           <div class="card">
             <div class="card-header">
-              <h3>1. 选择要打印的图片</h3>
-              <span class="hint">支持 JPG / PNG / WebP / BMP / GIF / TIFF</span>
-            </div>
-
-            <div id="img-drop-zone" class="drop-zone">
-              <input id="img-file-input" type="file" hidden accept="image/*" />
-              <div class="drop-icon">🖼️</div>
-              <div class="drop-title">点击从相册 / 文件夹选择图片，或拖到这里</div>
-              <div class="drop-desc">支持自动方向校正与实时四边边距预览</div>
-            </div>
-
-            <div id="img-preview-box" class="preview-box hidden">
-              <div class="file-meta">
-                <div>
-                  <div id="img-preview-filename" class="file-name"></div>
-                  <div id="img-preview-fileinfo" class="muted small"></div>
-                </div>
-                <button id="btn-clear-img" type="button" class="btn btn-ghost btn-sm">重新选择</button>
+              <div>
+                <h3>快速文字 / 便签打印</h3>
+                <span class="hint">自动排版为标准 A4 中文文档，适合临时打印清单、地址与笔记</span>
               </div>
-
-              <div class="paper-stage">
-                <div id="img-paper-sheet" class="paper-sheet">
-                  <div id="img-margin-frame" class="paper-margin-frame">
-                    <img id="img-preview-img" alt="图片预览" class="paper-content-img" />
-                  </div>
-                </div>
-              </div>
-              <div id="img-margin-readout" class="margin-readout muted small"></div>
             </div>
-          </div>
-
-          <!-- 右侧：图片打印参数与四边独立边距设置 -->
-          <div class="card">
-            <div class="card-header">
-              <h3>2. 图片打印设置</h3>
-            </div>
-
-            <form id="img-print-form" class="form-stack">
-              <div class="form-group">
-                <label for="img-printer">目标打印机</label>
-                <select id="img-printer" required></select>
-              </div>
-
+            <form id="note-print-form" class="form-stack">
               <div class="form-row-2">
                 <div class="form-group">
-                  <label for="img-copies">打印份数</label>
-                  <div class="stepper">
-                    <button type="button" class="stepper-btn" data-target="img-copies" data-step="-1">−</button>
-                    <input id="img-copies" type="number" min="1" max="99" value="1" />
-                    <button type="button" class="stepper-btn" data-target="img-copies" data-step="1">+</button>
-                  </div>
+                  <label for="note-printer">目标打印机</label>
+                  <select id="note-printer" required></select>
                 </div>
                 <div class="form-group">
-                  <label for="img-orientation">纸张方向</label>
-                  <select id="img-orientation">
-                    <option value="auto" selected>自动适配（推荐）</option>
-                    <option value="portrait">强制纵向</option>
-                    <option value="landscape">强制横向</option>
-                  </select>
-                </div>
-              </div>
-
-              <div class="form-row-2">
-                <div class="form-group">
-                  <label for="img-fit">缩放模式</label>
-                  <select id="img-fit">
-                    <option value="fit" selected>完整显示（不裁切图片）</option>
-                    <option value="fill">铺满边距区域（居中裁切）</option>
-                  </select>
-                </div>
-                <div class="form-group">
-                  <label for="img-dpi">渲染清晰度</label>
-                  <select id="img-dpi">
-                    <option value="150">150 DPI（快速）</option>
-                    <option value="300" selected>300 DPI（高清照片，推荐）</option>
-                    <option value="600">600 DPI（超清）</option>
-                  </select>
-                </div>
-              </div>
-
-              <!-- 图片四边独立边距面板 -->
-              <div class="margin-panel" data-scope="img">
-                <div class="margin-panel-header">
-                  <span>📐 纸张边距设置 (mm，上下左右独立)</span>
-                  <label class="inline-check">
-                    <input id="img-margin-sync" type="checkbox" />
-                    <span>四边同步</span>
-                  </label>
-                </div>
-                <div class="margin-presets">
-                  <button type="button" class="chip-btn" data-scope="img" data-preset="0">无边距 0</button>
-                  <button type="button" class="chip-btn" data-scope="img" data-preset="5">窄 5mm</button>
-                  <button type="button" class="chip-btn" data-scope="img" data-preset="10">标准 10mm</button>
-                  <button type="button" class="chip-btn" data-scope="img" data-preset="20">宽 20mm</button>
-                </div>
-                <div class="margin-grid">
-                  <div class="margin-field">
-                    <label for="img-margin-top">上边距 (mm)</label>
-                    <input id="img-margin-top" type="number" min="0" max="80" step="0.5" value="10" />
-                  </div>
-                  <div class="margin-field">
-                    <label for="img-margin-bottom">下边距 (mm)</label>
-                    <input id="img-margin-bottom" type="number" min="0" max="80" step="0.5" value="10" />
-                  </div>
-                  <div class="margin-field">
-                    <label for="img-margin-left">左边距 (mm)</label>
-                    <input id="img-margin-left" type="number" min="0" max="80" step="0.5" value="10" />
-                  </div>
-                  <div class="margin-field">
-                    <label for="img-margin-right">右边距 (mm)</label>
-                    <input id="img-margin-right" type="number" min="0" max="80" step="0.5" value="10" />
-                  </div>
+                  <label for="note-title">文档标题（选填）</label>
+                  <input id="note-title" type="text" placeholder="例如：待办事项 / 收货地址" />
                 </div>
               </div>
 
               <div class="form-group">
-                <label class="switch-label">
-                  <input id="img-grayscale" type="checkbox" checked />
-                  <span>黑白优化（黑白打印机开启更清晰，彩色打印机可取消勾选）</span>
-                </label>
+                <label for="note-text">正文内容</label>
+                <textarea id="note-text" rows="10" placeholder="在此输入或粘贴需要打印的文字内容..." required></textarea>
               </div>
 
-              <button id="btn-submit-img" type="submit" class="btn btn-primary btn-lg btn-block" disabled>
-                🖨️ 立即打印图片
+              <div class="form-row-2">
+                <div class="form-group">
+                  <label for="note-fontsize">字号大小</label>
+                  <select id="note-fontsize">
+                    <option value="10">小号 (10pt)</option>
+                    <option value="12" selected>标准 (12pt)</option>
+                    <option value="15">偏大 (15pt)</option>
+                    <option value="18">大号 (18pt)</option>
+                    <option value="24">超大 (24pt)</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label for="note-copies">打印份数</label>
+                  <input id="note-copies" type="number" min="1" max="99" value="1" />
+                </div>
+              </div>
+
+              <button id="btn-submit-note" type="submit" class="btn btn-primary btn-lg btn-block">
+                立即打印
               </button>
             </form>
+          </div>
+
+          <!-- 右侧：实时 A4 打印预览 -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>打印预览</h3>
+                <span class="hint">与实际出纸排版一致，输入内容或调整字号自动更新</span>
+              </div>
+              <span id="note-preview-badge" class="status-pill pill-muted">未输入内容</span>
+            </div>
+
+            <div class="preview-box">
+              <div class="a4-stage note-a4-stage">
+                <div class="a4-sheet note-a4-sheet">
+                  <img id="note-preview-img" alt="便签 A4 预览" class="note-preview-img hidden" />
+                  <div id="note-preview-placeholder" class="preview-placeholder">
+                    在左侧输入正文内容后，这里将实时生成标准 A4 打印预览
+                  </div>
+                </div>
+              </div>
+
+              <div id="note-preview-pager" class="preview-pager hidden">
+                <button id="btn-note-prev" type="button" class="btn btn-ghost btn-sm">上一页</button>
+                <span id="note-preview-page-label" class="muted small">第 1 / 1 页</span>
+                <button id="btn-note-next" type="button" class="btn btn-ghost btn-sm">下一页</button>
+              </div>
+            </div>
           </div>
         </div>
       </section>
 
-      <!-- ==================== 标签3：打印队列 ==================== -->
+      <!-- ==================== 标签 3：任务队列 ==================== -->
       <section id="tab-queue" class="tab-panel">
         <div class="card">
           <div class="card-header">
             <h3>打印任务与历史记录</h3>
             <div class="header-actions">
-              <button id="btn-refresh-jobs" class="btn btn-ghost btn-sm">刷新列表</button>
-              <button id="btn-clear-jobs" class="btn btn-danger-ghost btn-sm">清空已完成</button>
+              <button id="btn-clear-jobs" type="button" class="btn btn-danger-ghost btn-sm">清空历史</button>
             </div>
           </div>
           <div id="jobs-list" class="jobs-list">
@@ -373,73 +330,80 @@
         </div>
       </section>
 
-      <!-- ==================== 标签4：账号绑定与系统设置 ==================== -->
+      <!-- ==================== 标签 4：扫码与设置 ==================== -->
       <section id="tab-settings" class="tab-panel">
-        <div class="grid-2col">
-          <!-- 左侧：账号绑定（免扫码、免记网址） -->
-          <div class="card">
-            <div class="card-header">
-              <h3>ForinPrint 账号绑定</h3>
-              <span class="hint">手机登录同一账号自动连接，无需扫码和记住网址</span>
+        <!-- 本机 Windows 系统管理中心（仅本机访问可见，点击开关自动处理） -->
+        <div id="host-control-card" class="card host-control-card hidden">
+          <div class="card-header">
+            <div>
+              <h3>本机系统管理</h3>
+              <span class="hint">点击开关即可自动配置，无需手动操作脚本或命令</span>
             </div>
-
-            <div id="account-status-card" class="account-status-box">
-              <div class="account-status-row">
-                <span class="muted small">当前状态</span>
-                <strong id="acc-state-text">未绑定账号</strong>
-              </div>
-              <div class="account-status-row">
-                <span class="muted small">连接通道</span>
-                <span id="acc-channel-text" class="small">—</span>
-              </div>
-              <div id="acc-error-row" class="error-text small hidden"></div>
-            </div>
-
-            <form id="account-bind-form" class="form-stack">
-              <div class="form-group">
-                <label for="acc-device-name">本机设备名称（手机端显示名称）</label>
-                <input id="acc-device-name" type="text" placeholder="例如：客厅打印电脑 / 办公室 Win10" />
-              </div>
-
-              <div class="form-group">
-                <label for="acc-username">ForinPrint 账号</label>
-                <input id="acc-username" type="text" placeholder="输入自定义账号名或邮箱" required />
-              </div>
-
-              <div class="form-group">
-                <label for="acc-password">账号密码</label>
-                <input id="acc-password" type="password" placeholder="至少 4 位密码" required />
-              </div>
-
-              <div class="form-group">
-                <label for="acc-cloud-url">云中继服务器地址（选填，用于外网 4G/5G 远程打印）</label>
-                <input id="acc-cloud-url" type="url" placeholder="留空则使用局域网自动发现；外网填如 https://print.example.com" />
-                <div class="muted small">
-                  • 同 Wi-Fi 下无需填写，手机登录同一账号即可自动发现本机<br />
-                  • 填写自建云中继地址后，外出 4G/5G 也能免网址直接打印
-                </div>
-              </div>
-
-              <div class="btn-row">
-                <button id="btn-bind-login" type="submit" data-mode="login" class="btn btn-primary flex-1">
-                  🔗 登录并绑定
-                </button>
-                <button id="btn-bind-register" type="button" data-mode="register" class="btn btn-ghost flex-1">
-                  ✨ 注册新账号
-                </button>
-              </div>
-              <button id="btn-unbind" type="button" class="btn btn-danger-ghost btn-block hidden">
-                解除当前账号绑定
-              </button>
-            </form>
+            <button id="btn-open-data-dir" type="button" class="btn btn-ghost btn-sm">打开日志与数据目录</button>
           </div>
 
-          <!-- 右侧：打印机与本机系统设置 -->
-          <div class="card">
-            <div class="card-header">
-              <h3>打印机与系统设置</h3>
+          <div class="host-tiles">
+            <!-- 防火墙放行 -->
+            <div id="tile-firewall" class="host-tile">
+              <div class="host-tile-top">
+                <span class="host-tile-title">防火墙放行</span>
+                <label class="toggle-switch" title="开启或关闭防火墙端口放行">
+                  <input id="switch-firewall" type="checkbox" />
+                  <span class="toggle-track"></span>
+                </label>
+              </div>
+              <div id="fw-desc" class="host-tile-desc">开启后若系统已启用防火墙，将在后台自动放行打印端口</div>
             </div>
 
+            <!-- 开机自启动 -->
+            <div id="tile-autostart" class="host-tile">
+              <div class="host-tile-top">
+                <span class="host-tile-title">开机自启动</span>
+                <label class="toggle-switch" title="开启或关闭开机自动启动">
+                  <input id="switch-autostart" type="checkbox" />
+                  <span class="toggle-track"></span>
+                </label>
+              </div>
+              <div id="autostart-desc" class="host-tile-desc">开机后自动在右下角系统托盘静默运行，不弹黑框</div>
+            </div>
+
+            <!-- 开启公网穿透 -->
+            <div class="host-tile">
+              <div class="host-tile-top">
+                <span class="host-tile-title">开启公网穿透</span>
+                <label class="toggle-switch" title="开启或关闭公网远程打印穿透">
+                  <input id="switch-tunnel" type="checkbox" />
+                  <span class="toggle-track"></span>
+                </label>
+              </div>
+              <div id="tunnel-desc" class="host-tile-desc">开启后生成公网链接，实现远程打印</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-2col">
+          <!-- 左侧：手机扫码连接 -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>手机 / 平板扫码直连</h3>
+                <span class="hint">浏览器扫码即用，支持“添加到主屏幕”当 App 使用</span>
+              </div>
+            </div>
+            <div class="qr-section">
+              <img id="qr-image" class="qr-img" alt="访问二维码" />
+              <div id="access-urls" class="url-list"></div>
+              <div class="tip-box">
+                <strong>使用提示：</strong>同 Wi-Fi 下直接扫码即可打印；若开启了公网穿透或填入了公网地址，<strong>强烈建议在右侧设置访问密码 (PIN)</strong>，确保外网访问安全。
+              </div>
+            </div>
+          </div>
+
+          <!-- 右侧：打印服务配置 -->
+          <div class="card">
+            <div class="card-header">
+              <h3>打印服务配置</h3>
+            </div>
             <form id="settings-form" class="form-stack">
               <div class="form-group">
                 <label for="set-default-printer">默认打印机</label>
@@ -458,40 +422,26 @@
                 <div class="form-group checkbox-align">
                   <label class="switch-label">
                     <input id="set-default-grayscale" type="checkbox" checked />
-                    <span>默认开启黑白优化</span>
+                    <span>默认黑白优化</span>
                   </label>
                 </div>
               </div>
 
-              <div class="margin-panel compact">
-                <div class="margin-panel-header">
-                  <span>📐 默认打印边距 (mm)</span>
-                </div>
-                <div class="margin-grid">
-                  <div class="margin-field">
-                    <label for="set-margin-top">上</label>
-                    <input id="set-margin-top" type="number" min="0" max="80" step="0.5" value="10" />
-                  </div>
-                  <div class="margin-field">
-                    <label for="set-margin-bottom">下</label>
-                    <input id="set-margin-bottom" type="number" min="0" max="80" step="0.5" value="10" />
-                  </div>
-                  <div class="margin-field">
-                    <label for="set-margin-left">左</label>
-                    <input id="set-margin-left" type="number" min="0" max="80" step="0.5" value="10" />
-                  </div>
-                  <div class="margin-field">
-                    <label for="set-margin-right">右</label>
-                    <input id="set-margin-right" type="number" min="0" max="80" step="0.5" value="10" />
-                  </div>
-                </div>
+              <div class="form-group">
+                <label for="set-pin">访问密码 (PIN) <span id="pin-status-tag" class="muted small"></span></label>
+                <input id="set-pin" type="password" placeholder="留空不修改；输入 CLEAR 可取消密码" />
+                <div class="muted small">仅限制手机/局域网与外网设备，打印主机本机始终免密</div>
               </div>
 
               <div class="form-group">
-                <label class="switch-label">
-                  <input id="set-lan-discovery" type="checkbox" checked />
-                  <span>开启局域网自动发现（同 Wi-Fi 下手机自动直连）</span>
-                </label>
+                <label for="set-public-url">自定义公网地址（选填，如 https://print.forin.cc）</label>
+                <input id="set-public-url" type="url" placeholder="例如 https://print.forin.cc" />
+              </div>
+
+              <div class="form-group">
+                <label for="set-cf-token">Cloudflare 固定隧道 Token <span id="cf-token-status-tag" class="muted small"></span></label>
+                <input id="set-cf-token" type="password" placeholder="可直接粘贴整行安装命令或 Token；输入 CLEAR 清除" />
+                <div class="muted small">配置后打开上方「开启公网穿透」将绑定你的固定域名，留空则使用免费随机链接</div>
               </div>
 
               <hr class="divider" />
@@ -506,21 +456,10 @@
               <div class="form-group">
                 <label for="set-watch-path">监控目录路径（Windows 绝对路径）</label>
                 <input id="set-watch-path" type="text" placeholder="例如 D:\OneDrive\AutoPrint" />
+                <div class="muted small">放入该目录的文档将自动打印并归档到 Printed 子目录</div>
               </div>
 
-              <!-- Windows 桌面端专属系统控制 -->
-              <div id="windows-native-controls" class="win-box hidden">
-                <div class="win-box-title">🖥️ Windows 本机服务管理</div>
-                <label class="switch-label">
-                  <input id="set-win-autostart" type="checkbox" />
-                  <span>开机自动启动 ForinPrint（后台托盘常驻）</span>
-                </label>
-                <button id="btn-win-firewall" type="button" class="btn btn-ghost btn-sm">
-                  🛡️ 一键放行 Windows 防火墙端口 (8899 / 18899)
-                </button>
-              </div>
-
-              <button type="submit" class="btn btn-primary btn-block">💾 保存打印设置</button>
+              <button type="submit" class="btn btn-primary btn-block">保存配置</button>
             </form>
           </div>
         </div>

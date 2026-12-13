@@ -1,14 +1,21 @@
 # -*- mode: python ; coding: utf-8 -*-
 import os
+from PyInstaller.utils.hooks import collect_data_files
 
 icon_path = os.path.join('installer', 'ForinPrint.ico')
 icon_arg = icon_path if os.path.exists(icon_path) else None
+
+extra_datas = [('web', 'web')]
+try:
+    extra_datas += collect_data_files('certifi')
+except Exception:
+    pass
 
 a = Analysis(
     ['run_server.py'],
     pathex=[],
     binaries=[],
-    datas=[('web', 'web')],
+    datas=extra_datas,
     hiddenimports=[
         'uvicorn.logging',
         'uvicorn.loops',
@@ -20,17 +27,17 @@ a = Analysis(
         'uvicorn.protocols.websockets.auto',
         'uvicorn.lifespan',
         'uvicorn.lifespan.on',
-        'websockets',
-        'websockets.client',
-        'webview',
         'pystray',
         'pystray._win32',
+        'PIL._imaging',
+        'PIL._imagingft',
+        'PIL._webp',
         'win32timezone',
     ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['onnxruntime', 'pymupdf4llm', 'pymupdf_layout', 'networkx', 'numpy'],
+    excludes=['onnxruntime', 'pymupdf4llm', 'pymupdf_layout', 'networkx', 'numpy', 'tkinter'],
     noarchive=False,
     optimize=0,
 )
@@ -45,7 +52,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     console=False,
     icon=icon_arg,
     disable_windowed_traceback=False,
@@ -59,7 +66,7 @@ coll = COLLECT(
     a.binaries,
     a.datas,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     name='ForinPrint',
 )

@@ -1,8 +1,10 @@
 fastapi>=0.115.0
-uvicorn[standard]>=0.32.0
+uvicorn[standard]>=0.32.0; platform_machine != "armv7l" and platform_machine != "armv6l"
+uvicorn>=0.32.0; platform_machine == "armv7l" or platform_machine == "armv6l"
 python-multipart>=0.0.12
-PyMuPDF>=1.24.10
-Pillow>=11.0.0
+PyMuPDF>=1.24.10; platform_machine != "armv7l" and platform_machine != "armv6l"
+Pillow>=10.0.0
+qrcode>=8.0
+certifi>=2024.0.0
 pywin32>=308; sys_platform == "win32"
-pywebview>=5.3; sys_platform == "win32"
 pystray>=0.19.5; sys_platform == "win32"

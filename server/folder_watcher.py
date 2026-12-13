@@ -7,14 +7,11 @@ from typing import Optional
 
 from .config import UPLOAD_DIR, load_config
 from .job_manager import JobManager
-from .printer_engine import ALL_SUPPORTED_EXTS, classify_media_type, list_printers
+from .printer_engine import ALL_SUPPORTED_EXTS, list_printers
 
 
 class FolderWatcher:
-    """
-    自动监控目录打印（配合 OneDrive / 坚果云 / 局域网共享文件夹使用）：
-    发现新文件稳定后自动加入打印队列，并归档至 Printed 子目录。
-    """
+    """自动监控目录打印（配合 OneDrive / 坚果云 / 局域网共享文件夹使用）"""
 
     def __init__(self, job_manager: JobManager) -> None:
         self._job_manager = job_manager
@@ -92,14 +89,9 @@ class FolderWatcher:
                                 file_path=saved_copy,
                                 original_name=item.name,
                                 printer_name=printer,
-                                media_type=classify_media_type(saved_copy),
                                 copies=1,
                                 grayscale=bool(cfg.get("default_grayscale", True)),
                                 dpi=int(cfg.get("default_dpi", 300)),
-                                margin_top=float(cfg.get("default_margin_top_mm", 10.0)),
-                                margin_bottom=float(cfg.get("default_margin_bottom_mm", 10.0)),
-                                margin_left=float(cfg.get("default_margin_left_mm", 10.0)),
-                                margin_right=float(cfg.get("default_margin_right_mm", 10.0)),
                                 source="watch_folder",
                             )
             except Exception:

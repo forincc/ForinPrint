@@ -1,4 +1,4 @@
-const CACHE_NAME = 'forinprint-v2';
+const CACHE_NAME = 'forinprint-v28';
 const ASSETS = ['/', '/static/styles.css', '/static/app.js', '/static/icon.svg', '/manifest.json'];
 
 self.addEventListener('install', (event) => {
@@ -16,10 +16,27 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
-  if (event.request.url.includes('/api/')) {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin || url.pathname.startsWith('/api/')) {
     return;
   }
+
+  // 静态资源采用 Stale-While-Revalidate：有缓存时毫秒级秒开，同时后台静默刷新到最新版
   event.respondWith(
-    fetch(event.request).catch(() => caches.match(event.request))
+    caches.open(CACHE_NAME).then((cache) =>
+      cache.match(req).then((cached) => {
+        const networkPromise = fetch(req)
+          .then((resp) => {
+            if (resp && resp.ok && resp.type === 'basic') {
+              cache.put(req, resp.clone()).catch(() => {});
+            }
+            return resp;
+          })
+          .catch(() => cached);
+        return cached || networkPromise;
+      })
+    )
   );
 });

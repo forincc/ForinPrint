@@ -1,4 +1,4 @@
-name: Build ForinPrint Installers (Windows EXE & Android APK)
+name: Build ForinPrint (Windows Portable EXE)
 
 on:
   push:
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Build Windows Desktop & Installer (.exe)
+    name: Build Windows Portable EXE
     runs-on: windows-latest
     env:
       PYTHONUTF8: "1"
@@ -35,98 +35,39 @@ jobs:
       - name: Build ForinPrint.exe with PyInstaller
         run: pyinstaller --noconfirm --clean ForinPrint.spec
 
-      - name: Package Portable ZIP
+      - name: Assemble Portable Package
         shell: pwsh
         run: |
-          Compress-Archive -Path "dist\ForinPrint\*" -DestinationPath "ForinPrint_Windows_Portable.zip" -Force
-
-      - name: Build Windows Setup Installer (.exe) with Inno Setup
-        shell: pwsh
-        run: |
-          $iscc = @(
-            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
-          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-
-          if (-not $iscc) {
-            choco install innosetup -y
-            $iscc = @(
-              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
-            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          New-Item -ItemType Directory -Force -Path "dist\ForinPrint\clients" | Out-Null
+          Copy-Item "clients\print_cli.py" "dist\ForinPrint\clients\" -Force
+          Copy-Item "README.md" "dist\ForinPrint\" -Force
+          try {
+            Invoke-WebRequest -Uri "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe" -OutFile "dist\ForinPrint\cloudflared.exe" -UseBasicParsing
+          } catch {
+            Write-Warning "Skipping bundled cloudflared: $_"
           }
+          New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
+          Compress-Archive -Path "dist\ForinPrint" -DestinationPath "release-assets\ForinPrint_Windows_Portable.zip" -Force
+          Get-ChildItem "release-assets"
 
-          if (-not $iscc) {
-            throw "Inno Setup ISCC.exe not found"
-          }
-          & $iscc installer\ForinPrint.iss
-          New-Item -ItemType Directory -Force -Path "windows-dist" | Out-Null
-          Copy-Item "installer\Output\ForinPrint_Setup_*.exe" "windows-dist\" -Force
-          Move-Item "ForinPrint_Windows_Portable.zip" "windows-dist\" -Force
-          Get-ChildItem "windows-dist"
-
-      - name: Upload Windows artifacts
+      - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ForinPrint-Windows
-          path: windows-dist/*
-
-  build-android:
-    name: Build Android App (.apk)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.10.2"
-
-      - name: Build Android APK
-        working-directory: android
-        run: gradle assembleDebug --no-daemon
-
-      - name: Rename APK for distribution
-        run: |
-          mkdir -p android-dist
-          cp android/app/build/outputs/apk/debug/app-debug.apk android-dist/ForinPrint-2.0.0.apk
-
-      - name: Upload Android APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ForinPrint-Android
-          path: android-dist/ForinPrint-2.0.0.apk
-
-  publish-release:
-    name: Publish Release Assets
-    needs: [build-windows, build-android]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: release-assets
-          merge-multiple: true
-
-      - name: List built files
-        run: ls -lh release-assets
+          name: ForinPrint-Windows-Portable
+          path: release-assets/ForinPrint_Windows_Portable.zip
 
       - name: Create or update GitHub Release (latest)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: ForinPrint 最新安装包 (Windows EXE & Android APK)
+          name: ForinPrint Windows 绿色免安装版
           body: |
             自动构建产物：
-            - `ForinPrint_Setup_2.0.0.exe`：Windows 图形客户端安装程序（含本机打印、账号绑定、开机自启与防火墙放行）
-            - `ForinPrint_Windows_Portable.zip`：Windows 绿色免安装版
-            - `ForinPrint-2.0.0.apk`：Android 原生手机客户端（支持账号免扫码连接、最近文档、相册与图片文件夹、上下左右独立边距）
-          files: release-assets/*
+            - `ForinPrint_Windows_Portable.zip`：Windows 绿色免安装版（解压后双击 `ForinPrint.exe` 即可运行，**目标电脑无需安装 Python**）
+
+            主要特性：
+            - 无黑框常驻系统托盘，自动调用浏览器打开统一管理与打印界面（不依赖 Edge WebView2）
+            - 内置一键放行 Windows 防火墙、一键开机自启、一键 Cloudflare 临时公网穿透
+            - 支持 PDF / 图片 / Word / Excel / PPT / TXT 与快速便签打印，支持四边独立边距实时预览
+          files: release-assets/ForinPrint_Windows_Portable.zip
           make_latest: true

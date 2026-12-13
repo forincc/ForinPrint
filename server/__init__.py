@@ -1,1 +1,1 @@
-"""Remote Print Server - 跨平台远程打印服务端"""
+"""ForinPrint - 简洁可靠的跨平台远程与本地打印服务端"""

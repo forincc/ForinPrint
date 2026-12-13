@@ -1,4 +1,5 @@
 import json
+import logging
 import queue
 import threading
 import time
@@ -7,12 +8,15 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .config import JOBS_FILE, clamp_margin_mm, ensure_dirs, load_config
+from .config import APP_NAME, JOBS_FILE, UPLOAD_DIR, clamp_margin_mm, ensure_dirs, load_config
 from .printer_engine import (
-    classify_media_type,
+    SUPPORTED_IMAGE_EXTS,
     load_file_as_images,
     print_images_gdi,
+    render_text_to_images,
 )
+
+logger = logging.getLogger(APP_NAME)
 
 
 def now_str() -> str:
@@ -20,7 +24,7 @@ def now_str() -> str:
 
 
 class JobManager:
-    """线程安全的顺序打印队列管理器，支持图片与文档分类及四边独立边距"""
+    """线程安全的顺序打印队列管理器，支持文件打印、快速便签与四边独立边距"""
 
     def __init__(self) -> None:
         ensure_dirs()
@@ -77,7 +81,6 @@ class JobManager:
         file_path: Path,
         original_name: str,
         printer_name: str,
-        media_type: str = "",
         copies: int = 1,
         page_range: str = "",
         orientation: str = "auto",
@@ -92,29 +95,30 @@ class JobManager:
         output_file: Optional[str] = None,
     ) -> Dict[str, Any]:
         cfg = load_config()
-        resolved_media = media_type if media_type in ("image", "document") else classify_media_type(file_path)
-        if resolved_media == "unknown":
-            resolved_media = "document"
-
+        is_image = file_path.suffix.lower() in SUPPORTED_IMAGE_EXTS
+        fallback_margin = 10.0 if is_image else 0.0
         m_top = clamp_margin_mm(
-            cfg.get("default_margin_top_mm", 10.0) if margin_top is None else margin_top
+            fallback_margin if margin_top is None else margin_top,
+            default=fallback_margin,
         )
         m_bottom = clamp_margin_mm(
-            cfg.get("default_margin_bottom_mm", 10.0) if margin_bottom is None else margin_bottom
+            fallback_margin if margin_bottom is None else margin_bottom,
+            default=fallback_margin,
         )
         m_left = clamp_margin_mm(
-            cfg.get("default_margin_left_mm", 10.0) if margin_left is None else margin_left
+            fallback_margin if margin_left is None else margin_left,
+            default=fallback_margin,
         )
         m_right = clamp_margin_mm(
-            cfg.get("default_margin_right_mm", 10.0) if margin_right is None else margin_right
+            fallback_margin if margin_right is None else margin_right,
+            default=fallback_margin,
         )
 
         job_id = uuid.uuid4().hex[:12]
         job: Dict[str, Any] = {
             "id": job_id,
-            "media_type": resolved_media,  # image | document
+            "kind": "file",
             "filename": original_name,
-            "saved_name": file_path.name,
             "file_path": str(file_path),
             "printer": printer_name,
             "copies": max(1, min(99, int(copies))),
@@ -129,7 +133,7 @@ class JobManager:
             "margin_right": m_right,
             "source": source,
             "output_file": output_file,
-            "status": "queued",  # queued | printing | completed | failed
+            "status": "queued",
             "printed_pages": 0,
             "total_pages": 0,
             "error": "",
@@ -141,6 +145,59 @@ class JobManager:
             self._order.insert(0, job_id)
             self._save_history()
         self._queue.put(job_id)
+        logger.info("已入队文件打印任务 %s: %s -> %s", job_id, original_name, printer_name)
+        return self._public_job(job)
+
+    def submit_text_job(
+        self,
+        text: str,
+        title: str,
+        printer_name: str,
+        copies: int = 1,
+        font_size: int = 12,
+        grayscale: bool = True,
+        dpi: int = 300,
+        source: str = "web",
+        output_file: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        safe_title = (title or "快速便签").strip()[:40]
+        job_id = uuid.uuid4().hex[:12]
+        saved_path = UPLOAD_DIR / f"{job_id}_note.txt"
+        saved_path.write_text(text, encoding="utf-8")
+
+        job: Dict[str, Any] = {
+            "id": job_id,
+            "kind": "text",
+            "filename": f"{safe_title}.txt",
+            "note_title": safe_title,
+            "file_path": str(saved_path),
+            "printer": printer_name,
+            "copies": max(1, min(99, int(copies))),
+            "font_size": max(8, min(36, int(font_size))),
+            "page_range": "",
+            "orientation": "portrait",
+            "fit_mode": "fit",
+            "grayscale": bool(grayscale),
+            "dpi": int(dpi),
+            "margin_top": 0.0,
+            "margin_bottom": 0.0,
+            "margin_left": 0.0,
+            "margin_right": 0.0,
+            "source": source,
+            "output_file": output_file,
+            "status": "queued",
+            "printed_pages": 0,
+            "total_pages": 0,
+            "error": "",
+            "created_at": now_str(),
+            "finished_at": "",
+        }
+        with self._lock:
+            self._jobs[job_id] = job
+            self._order.insert(0, job_id)
+            self._save_history()
+        self._queue.put(job_id)
+        logger.info("已入队便签打印任务 %s: %s -> %s", job_id, safe_title, printer_name)
         return self._public_job(job)
 
     def reprint_job(self, job_id: str, printer_override: Optional[str] = None) -> Dict[str, Any]:
@@ -153,11 +210,22 @@ class JobManager:
                 raise FileNotFoundError("原始文件已被清理，无法重打")
 
             printer = printer_override or old["printer"]
+            if old.get("kind") == "text":
+                text = file_path.read_text(encoding="utf-8", errors="replace")
+                return self.submit_text_job(
+                    text=text,
+                    title=old.get("note_title", "快速便签"),
+                    printer_name=printer,
+                    copies=old.get("copies", 1),
+                    font_size=old.get("font_size", 12),
+                    grayscale=old.get("grayscale", True),
+                    dpi=old.get("dpi", 300),
+                    source="reprint",
+                )
             return self.submit_file_job(
                 file_path=file_path,
                 original_name=old["filename"],
                 printer_name=printer,
-                media_type=old.get("media_type", ""),
                 copies=old.get("copies", 1),
                 page_range=old.get("page_range", ""),
                 orientation=old.get("orientation", "auto"),
@@ -179,41 +247,6 @@ class JobManager:
                 if jid in self._jobs
             ]
 
-    def list_recent_documents(self, limit: int = 20) -> List[Dict[str, Any]]:
-        """返回最近打印过的可用文档列表（去重）"""
-        with self._lock:
-            seen_files = set()
-            docs: List[Dict[str, Any]] = []
-            for jid in self._order:
-                job = self._jobs.get(jid)
-                if not job:
-                    continue
-                if job.get("media_type") != "document":
-                    continue
-                fp = Path(job.get("file_path", ""))
-                if not fp.exists():
-                    continue
-                key = fp.name
-                if key in seen_files:
-                    continue
-                seen_files.add(key)
-                try:
-                    size = fp.stat().st_size
-                except OSError:
-                    size = 0
-                docs.append(
-                    {
-                        "saved_name": fp.name,
-                        "filename": job.get("filename", fp.name),
-                        "size": size,
-                        "total_pages": job.get("total_pages", 0),
-                        "last_printed_at": job.get("created_at", ""),
-                    }
-                )
-                if len(docs) >= limit:
-                    break
-            return docs
-
     def get_job(self, job_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
             job = self._jobs.get(job_id)
@@ -232,7 +265,8 @@ class JobManager:
     def clear_history(self) -> int:
         with self._lock:
             keep_ids = [
-                jid for jid in self._order
+                jid
+                for jid in self._order
                 if jid in self._jobs and self._jobs[jid].get("status") in ("queued", "printing")
             ]
             removed = len(self._order) - len(keep_ids)
@@ -269,11 +303,31 @@ class JobManager:
                 dpi = int(job.get("dpi") or cfg.get("default_dpi", 300))
                 file_path = Path(job["file_path"])
 
-                images, total_pages = load_file_as_images(
-                    file_path,
-                    page_range=job.get("page_range", ""),
-                    dpi=dpi,
-                )
+                if job.get("kind") == "text":
+                    content = file_path.read_text(encoding="utf-8", errors="replace")
+                    images = render_text_to_images(
+                        content,
+                        title=job.get("note_title", ""),
+                        dpi=dpi,
+                        font_size_pt=int(job.get("font_size", 12)),
+                        margin_top_mm=16.0,
+                        margin_bottom_mm=16.0,
+                        margin_left_mm=18.0,
+                        margin_right_mm=18.0,
+                        show_footer=True,
+                    )
+                    total_pages = len(images)
+                    m_top = m_bottom = m_left = m_right = 0.0
+                else:
+                    images, total_pages = load_file_as_images(
+                        file_path,
+                        page_range=job.get("page_range", ""),
+                        dpi=dpi,
+                    )
+                    m_top = float(job.get("margin_top", 10.0))
+                    m_bottom = float(job.get("margin_bottom", 10.0))
+                    m_left = float(job.get("margin_left", 10.0))
+                    m_right = float(job.get("margin_right", 10.0))
 
                 with self._lock:
                     job["total_pages"] = total_pages
@@ -286,11 +340,11 @@ class JobManager:
                     orientation=job.get("orientation", "auto"),
                     fit_mode=job.get("fit_mode", "fit"),
                     grayscale=job.get("grayscale", True),
-                    margin_top=float(job.get("margin_top", 10.0)),
-                    margin_bottom=float(job.get("margin_bottom", 10.0)),
-                    margin_left=float(job.get("margin_left", 10.0)),
-                    margin_right=float(job.get("margin_right", 10.0)),
-                    job_title=f"ForinPrint - {job['filename']}",
+                    margin_top=m_top,
+                    margin_bottom=m_bottom,
+                    margin_left=m_left,
+                    margin_right=m_right,
+                    job_title=f"{APP_NAME} - {job['filename']}",
                     output_file=job.get("output_file"),
                 )
 
@@ -299,7 +353,9 @@ class JobManager:
                     job["printed_pages"] = printed_pages
                     job["finished_at"] = now_str()
                     self._save_history()
+                logger.info("打印任务 %s 完成 (%s 页)", job_id, printed_pages)
             except Exception as exc:
+                logger.exception("打印任务 %s 失败: %s", job_id, exc)
                 with self._lock:
                     job["status"] = "failed"
                     job["error"] = str(exc)

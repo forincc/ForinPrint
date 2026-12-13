@@ -1,10 +1,10 @@
 {
-  "name": "ForinPrint 跨平台打印",
+  "name": "ForinPrint 远程打印",
   "short_name": "ForinPrint",
-  "description": "账号绑定免扫码的跨平台远程与本机打印助手（支持图片与文档打印、四边独立边距调节）",
+  "description": "简洁可靠的跨平台局域网与公网远程打印助手（支持手机 / Mac / Windows）",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#f3f6fb",
+  "background_color": "#f4f6fa",
   "theme_color": "#2563eb",
   "icons": [
     {
