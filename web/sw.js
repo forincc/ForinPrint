@@ -1,4 +1,4 @@
-const CACHE_NAME = 'forinprint-v29';
+const CACHE_NAME = 'forinprint-v30';
 const ASSETS = ['/', '/static/styles.css', '/static/app.js', '/static/icon.svg', '/manifest.json'];
 
 self.addEventListener('install', (event) => {

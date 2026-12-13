@@ -618,8 +618,8 @@ async def api_upload_preview(file: UploadFile = File(...), inline_preview: bool 
     size = await _stream_save_upload(file, saved_path, max_bytes)
 
     info = await asyncio.to_thread(get_file_info_and_preview, saved_path, inline_preview)
-    if info.get("total_pages", 0) > 1 and info.get("type") in ("pdf", "office", "text"):
-        # 后台静默预热第 2~3 页预览缓存，不阻塞上传响应
+    if inline_preview and info.get("total_pages", 0) > 1 and info.get("type") in ("pdf", "office", "text"):
+        # 仅在需要服务端预览时才后台预热第 2~3 页，前端本地预览预上传时零 CPU 消耗
         asyncio.create_task(asyncio.to_thread(prewarm_preview_pages, saved_path, 1, 2))
 
     return {
