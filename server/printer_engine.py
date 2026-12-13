@@ -132,7 +132,8 @@ def decode_printer_status(status: int) -> Tuple[str, bool, str, str]:
 _PRINTER_CACHE_LOCK = threading.Lock()
 _PRINTER_CACHE_DATA: List[Dict[str, Any]] = []
 _PRINTER_CACHE_TS: float = 0.0
-_PRINTER_CACHE_TTL: float = 2.0
+_PRINTER_CACHE_TTL: float = 6.0
+_PRINTER_REFRESHING: bool = False
 
 _PREVIEW_CACHE_LOCK = threading.Lock()
 _PREVIEW_CACHE: "OrderedDict[Tuple[str, int, int], Tuple[bytes, str]]" = OrderedDict()
@@ -190,54 +191,68 @@ def encode_preview_pil(img: Image.Image, quality: int = 72) -> Tuple[bytes, str]
 
 
 def _list_printers_cups() -> List[Dict[str, Any]]:
-    """通过标准 CUPS CLI（lpstat）枚举 Linux / macOS 打印机及 4 态状态（零 pycups 编译依赖）"""
+    """通过单次 CUPS CLI（直连本地 Unix Socket）枚举打印机与 4 态状态，零 DNS/多次子进程开销"""
     lpstat_bin = shutil.which("lpstat")
     if not lpstat_bin:
         return []
 
     env = {**os.environ, "LC_ALL": "C", "LANG": "C"}
+    cmd = [lpstat_bin]
+    if Path("/run/cups/cups.sock").exists():
+        cmd.extend(["-h", "/run/cups/cups.sock"])
+    elif Path("/var/run/cups/cups.sock").exists():
+        cmd.extend(["-h", "/var/run/cups/cups.sock"])
+    cmd.extend(["-p", "-d", "-o"])
 
-    def _run_lpstat(args: List[str]) -> str:
-        try:
-            proc = subprocess.run(
-                [lpstat_bin, *args],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=8,
-                env=env,
-            )
-            return proc.stdout or ""
-        except Exception:
-            return ""
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            env=env,
+        )
+        out = proc.stdout or ""
+    except Exception:
+        return []
 
     default_printer = ""
-    out_d = _run_lpstat(["-d"])
-    m_def = re.search(r"system default destination:\s*(\S+)", out_d)
-    if m_def:
-        default_printer = m_def.group(1).strip()
-
     jobs_per_printer: Dict[str, int] = {}
-    for line in _run_lpstat(["-o"]).splitlines():
-        parts = line.strip().split()
-        if parts and "-" in parts[0]:
-            pname = parts[0].rsplit("-", 1)[0]
-            jobs_per_printer[pname] = jobs_per_printer.get(pname, 0) + 1
-
-    out_p = _run_lpstat(["-p"])
     printers_raw: List[Dict[str, str]] = []
-    for raw_line in out_p.splitlines():
+    in_printer_block = False
+
+    for raw_line in out.splitlines():
+        line = raw_line.strip()
+        if not line:
+            in_printer_block = False
+            continue
         if raw_line.startswith("printer "):
-            m = re.match(r"^printer\s+(\S+)\s+(.*)$", raw_line.strip())
+            in_printer_block = True
+            m = re.match(r"^printer\s+(\S+)\s+(.*)$", line)
             if m:
                 printers_raw.append({"name": m.group(1), "state_line": m.group(2), "extra": ""})
-        elif printers_raw and raw_line.startswith(("\t", " ")):
-            note = raw_line.strip()
-            if note and note not in ("-", "Alerts: none"):
+            continue
+        if in_printer_block and raw_line.startswith(("\t", " ")):
+            if printers_raw and line not in ("-", "Alerts: none"):
                 prev_extra = printers_raw[-1]["extra"]
-                printers_raw[-1]["extra"] = f"{prev_extra} / {note}".strip(" /")
+                printers_raw[-1]["extra"] = f"{prev_extra} / {line}".strip(" /")
+            continue
+
+        in_printer_block = False
+        if line.startswith("system default destination:"):
+            default_printer = line.split(":", 1)[1].strip()
+            continue
+        if line.startswith("no system default destination"):
+            continue
+        # 其余非缩进行如 "HP-LaserJet-1020-15 root 1024 ..." 为排队任务
+        parts = line.split()
+        if len(parts) >= 3 and "-" in parts[0]:
+            pname, job_num = parts[0].rsplit("-", 1)
+            if job_num.isdigit():
+                jobs_per_printer[pname] = jobs_per_printer.get(pname, 0) + 1
 
     result: List[Dict[str, Any]] = []
     for item in printers_raw:
@@ -289,22 +304,9 @@ def _list_printers_cups() -> List[Dict[str, Any]]:
     return result
 
 
-def list_printers(force_refresh: bool = False) -> List[Dict[str, Any]]:
-    """列出本机所有可用打印机（Windows GDI / Linux CUPS 自动适配，带 2 秒短缓存）"""
-    global _PRINTER_CACHE_DATA, _PRINTER_CACHE_TS
-
-    now = time.monotonic()
-    if not force_refresh:
-        with _PRINTER_CACHE_LOCK:
-            if _PRINTER_CACHE_DATA and (now - _PRINTER_CACHE_TS) < _PRINTER_CACHE_TTL:
-                return [dict(item) for item in _PRINTER_CACHE_DATA]
-
+def _query_printers_fresh() -> List[Dict[str, Any]]:
     if not HAS_WIN32:
-        result = _list_printers_cups()
-        with _PRINTER_CACHE_LOCK:
-            _PRINTER_CACHE_DATA = [dict(item) for item in result]
-            _PRINTER_CACHE_TS = time.monotonic()
-        return result
+        return _list_printers_cups()
 
     try:
         default_printer = win32print.GetDefaultPrinter()
@@ -343,10 +345,43 @@ def list_printers(force_refresh: bool = False) -> List[Dict[str, Any]]:
         )
 
     result.sort(key=lambda x: (not x["is_default"], x["is_virtual"], x["name"].lower()))
-    with _PRINTER_CACHE_LOCK:
-        _PRINTER_CACHE_DATA = [dict(item) for item in result]
-        _PRINTER_CACHE_TS = time.monotonic()
     return result
+
+
+def _bg_refresh_printers() -> None:
+    global _PRINTER_CACHE_DATA, _PRINTER_CACHE_TS, _PRINTER_REFRESHING
+    try:
+        fresh = _query_printers_fresh()
+        with _PRINTER_CACHE_LOCK:
+            _PRINTER_CACHE_DATA = [dict(item) for item in fresh]
+            _PRINTER_CACHE_TS = time.monotonic()
+    except Exception:
+        pass
+    finally:
+        with _PRINTER_CACHE_LOCK:
+            _PRINTER_REFRESHING = False
+
+
+def list_printers(force_refresh: bool = False) -> List[Dict[str, Any]]:
+    """列出本机所有可用打印机（SWR 后台静默刷新：有缓存时 0.1ms 秒返，绝不阻塞网页连接）"""
+    global _PRINTER_CACHE_DATA, _PRINTER_CACHE_TS, _PRINTER_REFRESHING
+
+    now = time.monotonic()
+    if not force_refresh:
+        with _PRINTER_CACHE_LOCK:
+            has_cache = bool(_PRINTER_CACHE_DATA)
+            age = now - _PRINTER_CACHE_TS
+            if has_cache:
+                if age >= _PRINTER_CACHE_TTL and not _PRINTER_REFRESHING:
+                    _PRINTER_REFRESHING = True
+                    threading.Thread(target=_bg_refresh_printers, name="ForinPrintPrinterRefresh", daemon=True).start()
+                return [dict(item) for item in _PRINTER_CACHE_DATA]
+
+    fresh = _query_printers_fresh()
+    with _PRINTER_CACHE_LOCK:
+        _PRINTER_CACHE_DATA = [dict(item) for item in fresh]
+        _PRINTER_CACHE_TS = time.monotonic()
+    return fresh
 
 
 def parse_page_range(page_range: str, total_pages: int) -> List[int]:

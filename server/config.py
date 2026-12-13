@@ -1,11 +1,15 @@
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import uuid
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -214,8 +218,28 @@ def clamp_margin_mm(value: Any, default: float = 10.0) -> float:
     return round(max(0.0, min(80.0, v)), 1)
 
 
+_CONFIG_LOCK = threading.Lock()
+_CONFIG_CACHE_DATA: Optional[Dict[str, Any]] = None
+_CONFIG_CACHE_MTIME: int = -1
+
+_LAN_IPS_LOCK = threading.Lock()
+_LAN_IPS_CACHE: List[str] = []
+_LAN_IPS_TS: float = 0.0
+_LAN_IPS_TTL: float = 30.0
+
+
 def load_config() -> Dict[str, Any]:
+    global _CONFIG_CACHE_DATA, _CONFIG_CACHE_MTIME
     ensure_dirs()
+    try:
+        mtime = CONFIG_FILE.stat().st_mtime_ns if CONFIG_FILE.exists() else 0
+    except OSError:
+        mtime = 0
+
+    with _CONFIG_LOCK:
+        if _CONFIG_CACHE_DATA is not None and _CONFIG_CACHE_MTIME == mtime:
+            return dict(_CONFIG_CACHE_DATA)
+
     cfg = DEFAULT_CONFIG.copy()
     if CONFIG_FILE.exists():
         try:
@@ -239,34 +263,75 @@ def load_config() -> Dict[str, Any]:
     if env_pin:
         cfg["pin"] = env_pin
 
+    with _CONFIG_LOCK:
+        try:
+            _CONFIG_CACHE_MTIME = CONFIG_FILE.stat().st_mtime_ns if CONFIG_FILE.exists() else 0
+        except OSError:
+            _CONFIG_CACHE_MTIME = mtime
+        _CONFIG_CACHE_DATA = dict(cfg)
+
     return cfg
 
 
 def save_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    global _CONFIG_CACHE_DATA, _CONFIG_CACHE_MTIME
     ensure_dirs()
     clean = DEFAULT_CONFIG.copy()
     clean.update(cfg)
     if not clean.get("secret_key"):
         clean["secret_key"] = secrets.token_hex(24)
-    clean["default_margin_top_mm"] = clamp_margin_mm(clean.get("default_margin_top_mm", 10.0))
-    clean["default_margin_bottom_mm"] = clamp_margin_mm(clean.get("default_margin_bottom_mm", 10.0))
-    clean["default_margin_left_mm"] = clamp_margin_mm(clean.get("default_margin_left_mm", 10.0))
-    clean["default_margin_right_mm"] = clamp_margin_mm(clean.get("default_margin_right_mm", 10.0))
+    clean["default_margin_top_mm"] = clamp_margin_mm(clean.get("default_margin_top_mm", 0.0))
+    clean["default_margin_bottom_mm"] = clamp_margin_mm(clean.get("default_margin_bottom_mm", 0.0))
+    clean["default_margin_left_mm"] = clamp_margin_mm(clean.get("default_margin_left_mm", 0.0))
+    clean["default_margin_right_mm"] = clamp_margin_mm(clean.get("default_margin_right_mm", 0.0))
 
     CONFIG_FILE.write_text(
         json.dumps(clean, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    with _CONFIG_LOCK:
+        _CONFIG_CACHE_DATA = None
+        _CONFIG_CACHE_MTIME = -1
     return clean
 
 
-def get_lan_ips() -> List[str]:
-    """获取本机可用的局域网 IPv4 地址（优先返回活跃路由对应的 IP）"""
+def _linux_local_ipv4s() -> List[str]:
+    """Linux 下直接通过内核 ip 命令读取本机 IPv4，绝不触发主机名 DNS 解析阻塞"""
+    ip_bin = shutil.which("ip")
+    if not ip_bin:
+        return []
+    try:
+        proc = subprocess.run(
+            [ip_bin, "-4", "-o", "addr", "show", "scope", "global"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=1.5,
+        )
+        found: List[str] = []
+        for m in re.finditer(r"\binet\s+(\d+\.\d+\.\d+\.\d+)/", proc.stdout or ""):
+            addr = m.group(1)
+            if addr and not addr.startswith("127.") and not addr.startswith("169.254.") and addr not in found:
+                found.append(addr)
+        return found
+    except Exception:
+        return []
+
+
+def get_lan_ips(force_refresh: bool = False) -> List[str]:
+    """获取本机可用的局域网 IPv4 地址（带 30 秒缓存且避免 Linux DNS 超时阻塞）"""
+    global _LAN_IPS_CACHE, _LAN_IPS_TS
+    now = time.monotonic()
+    if not force_refresh:
+        with _LAN_IPS_LOCK:
+            if _LAN_IPS_CACHE and (now - _LAN_IPS_TS) < _LAN_IPS_TTL:
+                return list(_LAN_IPS_CACHE)
+
     ips: List[str] = []
 
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.settimeout(0.5)
+        s.settimeout(0.3)
         s.connect(("8.8.8.8", 80))
         primary_ip = s.getsockname()[0]
         s.close()
@@ -275,15 +340,24 @@ def get_lan_ips() -> List[str]:
     except Exception:
         pass
 
-    try:
-        hostname = socket.gethostname()
-        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
-            ip = info[4][0]
-            if ip and not ip.startswith("127.") and not ip.startswith("169.254.") and ip not in ips:
-                ips.append(ip)
-    except Exception:
-        pass
+    if os.name != "nt":
+        for addr in _linux_local_ipv4s():
+            if addr not in ips:
+                ips.append(addr)
+    else:
+        try:
+            hostname = socket.gethostname()
+            for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+                ip = info[4][0]
+                if ip and not ip.startswith("127.") and not ip.startswith("169.254.") and ip not in ips:
+                    ips.append(ip)
+        except Exception:
+            pass
 
     if not ips:
         ips.append("127.0.0.1")
+
+    with _LAN_IPS_LOCK:
+        _LAN_IPS_CACHE = list(ips)
+        _LAN_IPS_TS = time.monotonic()
     return ips

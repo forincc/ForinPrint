@@ -65,6 +65,9 @@ async def lifespan(_app: FastAPI):
     awake_keeper.start()
     job_manager.start()
     folder_watcher.start()
+    # 启动时后台预热局域网 IP 与打印机列表缓存，让首个页面访问毫秒级响应
+    asyncio.create_task(asyncio.to_thread(get_lan_ips))
+    asyncio.create_task(asyncio.to_thread(list_printers, True))
     cfg = load_config()
     if cfg.get("tunnel_enabled"):
         try:

@@ -585,7 +585,14 @@ def _persistent_cloudflared_path() -> Path:
     return DATA_DIR / "bin" / ("cloudflared.exe" if os.name == "nt" else "cloudflared")
 
 
+_CLOUDFLARED_BIN_CACHE: Optional[str] = None
+
+
 def find_cloudflared() -> Optional[str]:
+    global _CLOUDFLARED_BIN_CACHE
+    if _CLOUDFLARED_BIN_CACHE and Path(_CLOUDFLARED_BIN_CACHE).is_file():
+        return _CLOUDFLARED_BIN_CACHE
+
     exe_dir = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else DATA_DIR.parent
     exe_name = "cloudflared.exe" if os.name == "nt" else "cloudflared"
 
@@ -598,11 +605,13 @@ def find_cloudflared() -> Optional[str]:
     ]
     for c in priority_candidates:
         if c.is_file() and c.stat().st_size > 1024 * 1024:
-            return str(c)
+            _CLOUDFLARED_BIN_CACHE = str(c)
+            return _CLOUDFLARED_BIN_CACHE
 
     # 2. 系统 PATH
     found = shutil.which("cloudflared")
     if found:
+        _CLOUDFLARED_BIN_CACHE = found
         return found
 
     # 3. 系统常见安装路径
@@ -620,7 +629,8 @@ def find_cloudflared() -> Optional[str]:
         ]
     for c in candidates:
         if c.is_file():
-            return str(c)
+            _CLOUDFLARED_BIN_CACHE = str(c)
+            return _CLOUDFLARED_BIN_CACHE
     return None
 
 
