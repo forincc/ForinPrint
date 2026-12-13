@@ -1,5 +1,5 @@
-const CACHE_NAME = 'forinprint-v30';
-const ASSETS = ['/', '/static/styles.css', '/static/app.js', '/static/icon.svg', '/manifest.json'];
+const CACHE_NAME = 'forinprint-v31';
+const ASSETS = ['/', '/static/styles.css?v=31', '/static/app.js?v=31', '/static/icon.svg', '/manifest.json'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS)).catch(() => {}));
@@ -23,8 +23,8 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 第三方离线引擎 (/static/vendor/) 采用 Cache-First：首次懒加载后永久 0ms 本地秒读
-  if (url.pathname.startsWith('/static/vendor/')) {
+  // 第三方离线引擎 (/static/vendor/) 与图标采用 Cache-First：首次加载后永久 0ms 本地秒读
+  if (url.pathname.startsWith('/static/vendor/') || url.pathname === '/static/icon.svg') {
     event.respondWith(
       caches.open(CACHE_NAME).then((cache) =>
         cache.match(req).then((cached) => {
@@ -41,20 +41,16 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 静态资源采用 Stale-While-Revalidate：有缓存时毫秒级秒开，同时后台静默刷新到最新版
+  // HTML / JS / CSS 采用 Network-First：确保升级后刷新一次立即生效，离线时自动回退缓存
   event.respondWith(
-    caches.open(CACHE_NAME).then((cache) =>
-      cache.match(req).then((cached) => {
-        const networkPromise = fetch(req)
-          .then((resp) => {
-            if (resp && resp.ok && resp.type === 'basic') {
-              cache.put(req, resp.clone()).catch(() => {});
-            }
-            return resp;
-          })
-          .catch(() => cached);
-        return cached || networkPromise;
+    fetch(req)
+      .then((resp) => {
+        if (resp && resp.ok && resp.type === 'basic') {
+          const clone = resp.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(req, clone)).catch(() => {});
+        }
+        return resp;
       })
-    )
+      .catch(() => caches.match(req))
   );
 });

@@ -828,15 +828,14 @@
     state.prefetchedPreviews.clear();
   }
 
-  function updatePreviewFileInfo(extraStatus = '') {
+  function updatePreviewFileInfo() {
     const info = state.uploadedFile;
     if (!info) return;
     const sizeText = formatBytes(info.size || (state.localFile ? state.localFile.size : 0));
     const pageDesc = info.total_pages > 0
       ? ` · 共 ${info.total_pages} 页`
-      : (info.type === 'pdf' ? ' · 解析页数中...' : (info.type === 'office' ? ' · 打印时自动转换' : ''));
-    const suffix = extraStatus ? ` · ${extraStatus}` : '';
-    $('#preview-fileinfo').textContent = `${sizeText}${pageDesc}${suffix}`;
+      : (info.type === 'office' ? ' · 打印时自动转换' : '');
+    $('#preview-fileinfo').textContent = `${sizeText}${pageDesc}`;
   }
 
   function loadScriptOnce(src) {
@@ -1145,7 +1144,6 @@
 
     task.promise = (async () => {
       try {
-        updatePreviewFileInfo(isImage && file.size >= 1.5 * 1024 * 1024 ? '后台优化中...' : '后台预传中...');
         const uploadFile = isImage ? await optimizeImageForUpload(file) : file;
         if (isStale()) throw new Error('上传已取消');
 
@@ -1158,7 +1156,6 @@
           (pct) => {
             if (isStale()) return;
             task.progress = pct;
-            updatePreviewFileInfo(pct < 100 ? `后台预传 ${pct}%` : '主机接收完成...');
           },
           (xhr) => {
             task.xhr = xhr;
@@ -1179,12 +1176,12 @@
           if (!state.uploadedFile.total_pages && res.total_pages) {
             state.uploadedFile.total_pages = res.total_pages;
           }
+          updatePreviewFileInfo();
           // 若本地 PDF 预览之前降级，收到服务端 saved_name 后自动补显预览
           if (state.uploadedFile.mode === 'server-fallback') {
             renderPreviewPage();
           }
         }
-        updatePreviewFileInfo('已就绪');
         return res.saved_name;
       } catch (err) {
         if (state.preUpload === task) {
@@ -1192,7 +1189,6 @@
           state.isUploading = false;
           if (!isStale()) {
             task.status = 'error';
-            updatePreviewFileInfo('打印时自动重传');
           }
         }
         throw err;
@@ -1228,7 +1224,6 @@
 
     task.promise = (async () => {
       try {
-        updatePreviewFileInfo(`已切换仅传选中 ${indices.length} 页，裁切中...`);
         const miniPdf = await extractPdfPagesLocal(file, indices);
         if (isStale()) throw new Error('上传已取消');
 
@@ -1241,7 +1236,6 @@
           (pct) => {
             if (isStale()) return;
             task.progress = pct;
-            updatePreviewFileInfo(pct < 100 ? `仅传选中 ${indices.length} 页 (${pct}%)` : '选中页接收完成...');
           },
           (xhr) => {
             task.xhr = xhr;
@@ -1254,7 +1248,6 @@
         task.savedName = res.saved_name;
         task.xhr = null;
         state.isUploading = false;
-        updatePreviewFileInfo(`已就绪（仅选中 ${indices.length} 页）`);
         return res.saved_name;
       } catch (err) {
         if (state.preUpload === task) {
@@ -1262,7 +1255,6 @@
           state.isUploading = false;
           if (!isStale()) {
             task.status = 'error';
-            updatePreviewFileInfo('打印时发送选中页');
           }
         }
         throw err;
@@ -1366,6 +1358,7 @@
       $('#file-preview-box').classList.remove('hidden');
       $('#btn-clear-file').classList.remove('hidden');
       $('#preview-filename').textContent = file.name;
+      updatePreviewFileInfo();
       $('#btn-submit-file').disabled = false;
       setUniformMargins(10);
       renderPreviewPage();
@@ -1374,7 +1367,7 @@
       return;
     }
 
-    // 2. 所有 PDF：本地极速预览与后台预上传同步启动（输入页码范围时可随时掐断整份上传改传选中页）
+    // 2. 所有 PDF：本地极速预览与后台预上传同步启动（预览区直接本地出图，不显示上传浮层）
     if (isPdf) {
       state.localFile = file;
       state.uploadedFile = {
@@ -1389,21 +1382,21 @@
       $('#file-preview-box').classList.remove('hidden');
       $('#btn-clear-file').classList.remove('hidden');
       $('#preview-filename').textContent = file.name;
+      updatePreviewFileInfo();
       $('#preview-img').classList.add('hidden');
       $('#preview-pager').classList.add('hidden');
-      $('#preview-placeholder').textContent = '正在本地生成预览...';
+      $('#preview-placeholder').textContent = '正在加载本地预览...';
       $('#preview-placeholder').classList.remove('hidden');
       $('#btn-submit-file').disabled = false;
       setUniformMargins(0);
 
-      // 线 B：0ms 立即在后台启动整份预上传（与本地渲染并行，不等待 pdf.js）
-      startBackgroundFullPreUpload(file, false, sessionSeq);
-
-      // 线 A：同步在浏览器本地加载 pdf.js 渲染预览与翻页
+      // 线 A：优先确保 pdf.js 就绪并立即在浏览器本地渲染预览，同时启动线 B 后台静默预上传
       (async () => {
         try {
           const pdfjsLib = await ensurePdfJs();
           if (sessionSeq !== state.fileSessionSeq) return;
+          // 引擎就绪后立即并行启动后台静默上传，避免初次拉取引擎时被上传抢占带宽
+          startBackgroundFullPreUpload(file, false, sessionSeq);
           const rawBytes = await file.arrayBuffer();
           if (sessionSeq !== state.fileSessionSeq) return;
           const pdfDoc = await pdfjsLib.getDocument({ data: rawBytes }).promise;
@@ -1413,24 +1406,24 @@
           }
           state.localPdfDoc = pdfDoc;
           state.uploadedFile.total_pages = pdfDoc.numPages || 1;
-          const stText = state.fullSavedName
-            ? '已就绪'
-            : (state.preUpload && state.preUpload.progress > 0 ? `后台预传 ${state.preUpload.progress}%` : '后台预传中...');
-          updatePreviewFileInfo(stText);
+          updatePreviewFileInfo();
           await renderPreviewPage();
-          // 若用户在 pdf.js 解析期间已输入页码范围，立即触发智能抢占裁切
+          // 若用户在本地解析期间已输入页码范围，立即触发智能抢占裁切
           if ($('#file-pages').value.trim()) {
             handlePageRangeChanged();
           }
         } catch (_) {
           if (sessionSeq !== state.fileSessionSeq) return;
           cleanupLocalPdf();
+          if (!state.preUpload && !state.fullSavedName) {
+            startBackgroundFullPreUpload(file, false, sessionSeq);
+          }
           if (state.uploadedFile) {
             state.uploadedFile.mode = 'server-fallback';
             if (state.fullSavedName) {
               renderPreviewPage();
             } else {
-              $('#preview-placeholder').textContent = '正在等待主机生成预览...';
+              $('#preview-placeholder').textContent = '正在加载预览...';
             }
           }
         }
@@ -1718,7 +1711,7 @@
           state.fullSavedName = resp.saved_name;
           state.fullSavedDpi = curDpi;
           info.saved_name = resp.saved_name;
-          updatePreviewFileInfo('已就绪');
+          updatePreviewFileInfo();
         }
       } else {
         btn.textContent = '正在提交任务...';
@@ -2085,6 +2078,13 @@
       toast(err.message, 'error', saveBtn);
     }
   });
+
+  // 页面首屏渲染完成后在空闲时静默预热缓存离线 PDF 引擎，确保首次选 PDF 即刻秒开本地预览
+  setTimeout(() => {
+    if (!document.hidden && !state.isUploading) {
+      ensurePdfJs().catch(() => {});
+    }
+  }, 1800);
 
   checkAuthAndBoot();
 })();
