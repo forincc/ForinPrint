@@ -62,10 +62,21 @@ if ! .venv/bin/pip install --no-cache-dir --prefer-binary -i "${PIP_MIRROR}" -r 
 fi
 
 echo "[3/5] 准备 Cloudflare 公网穿透组件 (cloudflared)..."
-if ! command -v cloudflared >/dev/null 2>&1; then
+NEED_CF=1
+if command -v cloudflared >/dev/null 2>&1; then
+  if cloudflared --version >/dev/null 2>&1; then
+    echo "  -> 已检测到可用 $(command -v cloudflared)"
+    NEED_CF=0
+  else
+    echo "  -> 检测到现有 cloudflared 无法在当前架构执行，将重新下载匹配版本..."
+  fi
+fi
+
+if [ "${NEED_CF}" -eq 1 ]; then
   case "${ARCH}" in
     aarch64|arm64) CF_BIN="cloudflared-linux-arm64" ;;
-    armv7l|armv6l|armhf|arm*) CF_BIN="cloudflared-linux-arm" ;;
+    armv7l|armv7|armhf) CF_BIN="cloudflared-linux-armhf" ;;
+    arm*) CF_BIN="cloudflared-linux-arm" ;;
     x86_64|amd64) CF_BIN="cloudflared-linux-amd64" ;;
     *) CF_BIN="cloudflared-linux-386" ;;
   esac
@@ -76,13 +87,11 @@ if ! command -v cloudflared >/dev/null 2>&1; then
     || curl -fL --connect-timeout 25 -o "${TMP_CF}" "${CF_URL}"; then
     mv -f "${TMP_CF}" /usr/local/bin/cloudflared
     chmod +x /usr/local/bin/cloudflared
-    echo "  -> cloudflared 已安装至 /usr/local/bin/cloudflared"
+    echo "  -> cloudflared 已安装至 /usr/local/bin/cloudflared ($(/usr/local/bin/cloudflared --version 2>&1 | head -n 1))"
   else
     rm -f "${TMP_CF}"
     echo "  -> [警告] 暂时未能下载 cloudflared（不影响局域网打印，稍后可在网页开关自动重试）"
   fi
-else
-  echo "  -> 已检测到 $(command -v cloudflared)"
 fi
 
 echo "[4/5] 配置 systemd 开机自启服务 (forinprint.service)..."

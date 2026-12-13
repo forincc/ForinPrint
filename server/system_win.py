@@ -653,7 +653,9 @@ class CloudflareTunnelManager:
             return cls.DOWNLOAD_URL_AMD64 if is_64 else cls.DOWNLOAD_URL_386
         if arch in ("aarch64", "arm64"):
             return f"{cls.RELEASE_BASE}/cloudflared-linux-arm64"
-        if arch.startswith("arm") or "armhf" in arch:
+        if arch in ("armv7l", "armv7", "armhf"):
+            return f"{cls.RELEASE_BASE}/cloudflared-linux-armhf"
+        if arch.startswith("arm"):
             return f"{cls.RELEASE_BASE}/cloudflared-linux-arm"
         if arch in ("x86_64", "amd64"):
             return f"{cls.RELEASE_BASE}/cloudflared-linux-amd64"
@@ -914,6 +916,7 @@ class CloudflareTunnelManager:
         connected_once = False
         fatal_error = ""
         last_err_line = ""
+        last_any_line = ""
         try:
             assert proc.stdout is not None
             for raw_line in proc.stdout:
@@ -922,6 +925,7 @@ class CloudflareTunnelManager:
                 line = raw_line.decode("utf-8", errors="ignore").strip()
                 if not line:
                     continue
+                last_any_line = line[:160]
                 low = line.lower()
 
                 # 记录关键日志便于排错（隐藏 Token）
@@ -966,14 +970,28 @@ class CloudflareTunnelManager:
                 last_err_line = str(exc)
         finally:
             rc = proc.poll()
+            if rc is None:
+                try:
+                    rc = proc.wait(timeout=1.0)
+                except Exception:
+                    rc = proc.poll()
             if rc not in (None, 0) and not self._cancel_event.is_set():
-                logger.warning("cloudflared 进程退出 (rc=%s, last_err=%s)", rc, last_err_line)
+                logger.warning(
+                    "cloudflared 进程退出 (rc=%s, last_err=%s, last_line=%s)",
+                    rc,
+                    last_err_line,
+                    last_any_line,
+                )
             with self._lock:
                 if self._proc is proc:
                     self._proc = None
                     self._url = ""
-                    if last_err_line and not fatal_error:
-                        self._error = f"连接异常，正在重试：{last_err_line}"
+                    if not fatal_error:
+                        detail = last_err_line or last_any_line
+                        if detail:
+                            self._error = f"连接异常 (rc={rc})，正在重试：{detail}"
+                        elif rc not in (None, 0):
+                            self._error = f"cloudflared 异常退出 (退出码 {rc})，请检查架构版本或日志"
         return connected_once, fatal_error
 
     def stop(self) -> Dict[str, Any]:
