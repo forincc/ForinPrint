@@ -409,6 +409,23 @@ body {
   margin-bottom: 18px;
 }
 
+.card-header-nowrap {
+  flex-wrap: nowrap;
+  min-height: 28px;
+}
+
+.card-header-nowrap h3 {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#note-preview-badge {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
 .card-header h3 {
   font-size: 16px;
   font-weight: 700;
