@@ -141,6 +141,8 @@ _PRINTER_REFRESHING: bool = False
 _PREVIEW_CACHE_LOCK = threading.Lock()
 _PREVIEW_CACHE: "OrderedDict[Tuple[str, int, int], Tuple[bytes, str]]" = OrderedDict()
 _PREVIEW_CACHE_MAX = 64
+# Pillow FreeTypeFont 底层共享 C FT_Face 状态，并发测量/绘制易触发异常，串行加锁确保高并发预览 100% 稳定
+_TEXT_RENDER_LOCK = threading.RLock()
 
 
 def _preview_cache_get(key: Tuple[str, int, int]) -> Optional[Tuple[bytes, str]]:
@@ -449,6 +451,24 @@ def _resolve_chinese_font_path() -> Optional[str]:
     for font_path in candidates:
         if font_path.exists():
             return str(font_path)
+    # 兜底扫描 Linux 系统字体目录，避免回退到仅支持 ASCII 的点阵字体导致中文渲染报错
+    linux_fonts_root = Path("/usr/share/fonts")
+    if linux_fonts_root.is_dir():
+        cjk_keywords = ("wqy", "noto", "cjk", "sourcehan", "han", "droid", "pingfang", "yahei")
+        fallback_any: Optional[str] = None
+        try:
+            for p in linux_fonts_root.rglob("*"):
+                if not p.is_file() or p.suffix.lower() not in (".ttc", ".ttf", ".otf"):
+                    continue
+                low = p.name.lower()
+                if any(k in low for k in cjk_keywords):
+                    return str(p)
+                if fallback_any is None:
+                    fallback_any = str(p)
+        except OSError:
+            pass
+        if fallback_any:
+            return fallback_any
     return None
 
 
@@ -473,11 +493,14 @@ def _wrap_text_fast(text: str, font: ImageFont.FreeTypeFont, max_width: int) -> 
         w = char_widths.get(ch)
         if w is not None:
             return w
-        if has_getlength:
-            w = float(font.getlength(ch))
-        else:
-            bbox = font.getbbox(ch)
-            w = float(bbox[2] - bbox[0]) if bbox else 8.0
+        try:
+            if has_getlength:
+                w = float(font.getlength(ch))
+            else:
+                bbox = font.getbbox(ch)
+                w = float(bbox[2] - bbox[0]) if bbox else 8.0
+        except Exception:
+            w = float(getattr(font, "size", 16) or 16) * (1.0 if ord(ch) > 127 else 0.55)
         char_widths[ch] = w
         return w
 
@@ -531,9 +554,9 @@ def _paginate_text_layout(
     title_line_h = int(title_px * 1.4)
     footer_reserve = int(0.35 * dpi) if show_footer else 0
 
-    wrapped_lines = _wrap_text_fast(text, body_font, content_width)
     title_clean = title.strip()
     title_lines = _wrap_text_fast(title_clean, title_font, content_width) if title_clean else []
+    wrapped_lines = [] if (not text.strip() and title_clean) else _wrap_text_fast(text, body_font, content_width)
 
     page_slices: List[Tuple[int, int]] = []
     idx = 0
@@ -549,6 +572,8 @@ def _paginate_text_layout(
             idx += 1
         page_slices.append((start_idx, idx))
         page_num += 1
+    if not page_slices:
+        page_slices.append((0, 0))
 
     return {
         "width": width,
@@ -593,15 +618,20 @@ def _draw_text_page_from_layout(layout: Dict[str, Any], page_index: int) -> Imag
 
     if page_index == 0 and title_lines:
         for t_line in title_lines:
-            tb = draw.textbbox((0, 0), t_line, font=title_font)
-            tw = tb[2] - tb[0]
-            tx = m_left + max(0, (content_width - tw) // 2)
-            draw.text((tx, y), t_line, fill="black", font=title_font)
+            if t_line:
+                try:
+                    tb = draw.textbbox((0, 0), t_line, font=title_font)
+                    tw = tb[2] - tb[0]
+                except Exception:
+                    tw = 0
+                tx = m_left + max(0, (content_width - tw) // 2)
+                draw.text((tx, y), t_line, fill="black", font=title_font)
             y += title_line_h
         y += int(font_px * 1.6)
 
     for line in wrapped_lines[start_idx:end_idx]:
-        draw.text((m_left, y), line, fill="black", font=body_font)
+        if line:
+            draw.text((m_left, y), line, fill="black", font=body_font)
         y += line_height
 
     if layout["show_footer"]:
@@ -631,20 +661,21 @@ def render_text_page(
     show_footer: bool = True,
 ) -> Tuple[Image.Image, int, int]:
     """按需只渲染纯文本/便签的指定单页，返回 (Image, total_pages, actual_page_index)"""
-    layout = _paginate_text_layout(
-        text=text,
-        title=title,
-        dpi=dpi,
-        font_size_pt=font_size_pt,
-        margin_top_mm=margin_top_mm,
-        margin_bottom_mm=margin_bottom_mm,
-        margin_left_mm=margin_left_mm,
-        margin_right_mm=margin_right_mm,
-        show_footer=show_footer,
-    )
-    total = len(layout["page_slices"])
-    idx = max(0, min(int(page_index), total - 1))
-    return _draw_text_page_from_layout(layout, idx), total, idx
+    with _TEXT_RENDER_LOCK:
+        layout = _paginate_text_layout(
+            text=text,
+            title=title,
+            dpi=dpi,
+            font_size_pt=font_size_pt,
+            margin_top_mm=margin_top_mm,
+            margin_bottom_mm=margin_bottom_mm,
+            margin_left_mm=margin_left_mm,
+            margin_right_mm=margin_right_mm,
+            show_footer=show_footer,
+        )
+        total = len(layout["page_slices"])
+        idx = max(0, min(int(page_index), total - 1))
+        return _draw_text_page_from_layout(layout, idx), total, idx
 
 
 def render_text_to_images(
@@ -659,18 +690,19 @@ def render_text_to_images(
     show_footer: bool = True,
 ) -> List[Image.Image]:
     """将纯文本/便签排版为标准 A4 高清图像列表"""
-    layout = _paginate_text_layout(
-        text=text,
-        title=title,
-        dpi=dpi,
-        font_size_pt=font_size_pt,
-        margin_top_mm=margin_top_mm,
-        margin_bottom_mm=margin_bottom_mm,
-        margin_left_mm=margin_left_mm,
-        margin_right_mm=margin_right_mm,
-        show_footer=show_footer,
-    )
-    return [_draw_text_page_from_layout(layout, i) for i in range(len(layout["page_slices"]))]
+    with _TEXT_RENDER_LOCK:
+        layout = _paginate_text_layout(
+            text=text,
+            title=title,
+            dpi=dpi,
+            font_size_pt=font_size_pt,
+            margin_top_mm=margin_top_mm,
+            margin_bottom_mm=margin_bottom_mm,
+            margin_left_mm=margin_left_mm,
+            margin_right_mm=margin_right_mm,
+            show_footer=show_footer,
+        )
+        return [_draw_text_page_from_layout(layout, i) for i in range(len(layout["page_slices"]))]
 
 
 @functools.lru_cache(maxsize=1)
@@ -998,13 +1030,14 @@ def prewarm_preview_pages(file_path: Path, start_page: int = 1, count: int = 2) 
     elif ext in SUPPORTED_TEXT_EXTS:
         try:
             content = file_path.read_text(encoding="utf-8", errors="replace")
-            layout = _paginate_text_layout(content, title=file_path.name, dpi=90)
-            total = len(layout["page_slices"])
-            for p in range(start_page, min(total, start_page + count)):
-                key = _make_preview_cache_key(file_path, p)
-                if _preview_cache_get(key) is None:
-                    img = _draw_text_page_from_layout(layout, p)
-                    _preview_cache_set(key, encode_preview_pil(img))
+            with _TEXT_RENDER_LOCK:
+                layout = _paginate_text_layout(content, title=file_path.name, dpi=90)
+                total = len(layout["page_slices"])
+                for p in range(start_page, min(total, start_page + count)):
+                    key = _make_preview_cache_key(file_path, p)
+                    if _preview_cache_get(key) is None:
+                        img = _draw_text_page_from_layout(layout, p)
+                        _preview_cache_set(key, encode_preview_pil(img))
         except Exception:
             pass
 
@@ -1054,17 +1087,18 @@ def get_file_info_and_preview(file_path: Path, include_first_preview: bool = Fal
 
     if ext in SUPPORTED_TEXT_EXTS:
         content = file_path.read_text(encoding="utf-8", errors="replace")
-        layout = _paginate_text_layout(content, title=file_path.name, dpi=90)
-        total = len(layout["page_slices"])
-        res = {"type": "text", "total_pages": total, "previewable": total > 0}
-        if include_first_preview and total > 0:
-            img0 = _draw_text_page_from_layout(layout, 0)
-            first_bytes, media = encode_preview_pil(img0)
-            _preview_cache_set(_make_preview_cache_key(file_path, 0), (first_bytes, media))
-            data_url = _inline_preview_data_url(first_bytes, media)
-            if data_url:
-                res["first_preview"] = data_url
-        return res
+        with _TEXT_RENDER_LOCK:
+            layout = _paginate_text_layout(content, title=file_path.name, dpi=90)
+            total = len(layout["page_slices"])
+            res = {"type": "text", "total_pages": total, "previewable": total > 0}
+            if include_first_preview and total > 0:
+                img0 = _draw_text_page_from_layout(layout, 0)
+                first_bytes, media = encode_preview_pil(img0)
+                _preview_cache_set(_make_preview_cache_key(file_path, 0), (first_bytes, media))
+                data_url = _inline_preview_data_url(first_bytes, media)
+                if data_url:
+                    res["first_preview"] = data_url
+            return res
 
     if ext in SUPPORTED_OFFICE_EXTS:
         cached_pdf = get_office_cached_pdf(file_path)

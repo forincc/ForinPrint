@@ -402,7 +402,7 @@ body {
 
 .card-header {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px;
@@ -434,7 +434,7 @@ body {
 
 .host-tiles {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 14px;
 }
 
@@ -654,6 +654,15 @@ body {
   border: 1px solid var(--border);
 }
 
+.file-meta > div {
+  min-width: 0;
+  flex: 1;
+}
+
+#preview-margin-tag {
+  flex-shrink: 0;
+}
+
 .file-name {
   font-weight: 600;
   font-size: 14px;
@@ -862,13 +871,14 @@ textarea {
 }
 
 .preset-btn {
-  padding: 7px 6px;
+  padding: 7px 4px;
   border-radius: 9px;
   border: 1px solid var(--border);
   background: var(--surface-alt);
   color: var(--muted);
   font-size: 12px;
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
   transition: all 0.15s;
 }
@@ -1027,7 +1037,7 @@ textarea {
 
 .job-info {
   flex: 1;
-  min-width: 220px;
+  min-width: 0;
 }
 
 .job-title {
@@ -1037,6 +1047,11 @@ textarea {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.job-title > span:first-child {
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .job-meta {
@@ -1099,6 +1114,10 @@ textarea {
   border-radius: 10px;
   font-size: 13px;
   word-break: break-all;
+}
+
+.url-row button {
+  flex-shrink: 0;
 }
 
 .tip-box {
@@ -1325,6 +1344,30 @@ textarea {
   .tab-btn .badge {
     font-size: 10px;
     padding: 1px 5px;
+  }
+  #note-text {
+    min-height: 140px;
+    height: 160px;
+  }
+  .note-a4-stage {
+    min-height: 340px;
+  }
+  .job-item {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .job-actions {
+    justify-content: flex-end;
+  }
+}
+
+@media (max-width: 480px) {
+  .margin-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .file-meta {
+    flex-wrap: wrap;
+    gap: 8px;
   }
 }
 

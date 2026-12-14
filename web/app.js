@@ -35,6 +35,7 @@
     notePreviewTimer: null,
     notePreviewAbort: null,
     notePreviewCache: new Map(),
+    noteComposing: false,
     jobsTimer: null,
     printersTimer: null,
     tunnelPollTimer: null,
@@ -1952,26 +1953,7 @@
       try {
         const url = await renderLocalPdfPageToUrl(docRef, targetPage);
         if (seq !== state.localPdfRenderSeq || state.localPdfDoc !== docRef) return;
-        if (info.mode === 'local-office' && state.localOfficePages.length > 0) {
-      const seq = ++state.localOfficeRenderSeq;
-      const targetPage = state.previewPage;
-      try {
-        const url = await renderLocalOfficePageToUrl(targetPage);
-        if (seq !== state.localOfficeRenderSeq) return;
         holder.classList.add('hidden');
-        imgEl.classList.remove('hidden');
-        imgEl.src = url;
-        prefetchNeighborPages(info, targetPage);
-      } catch (_) {
-        if (seq !== state.localOfficeRenderSeq) return;
-        holder.textContent = '当前页预览加载失败';
-        holder.classList.remove('hidden');
-        imgEl.classList.add('hidden');
-      }
-      return;
-    }
-
-    holder.classList.add('hidden');
         imgEl.classList.remove('hidden');
         imgEl.src = url;
         prefetchNeighborPages(info, targetPage);
@@ -2219,6 +2201,10 @@
 
   // ==================== 文字便签预览与打印 ====================
 
+  function hasNoteContent() {
+    return Boolean($('#note-title').value.trim() || $('#note-text').value.trim());
+  }
+
   function clearNotePreviewCache() {
     state.notePreviewCache.forEach((entry) => {
       if (entry && entry.url) URL.revokeObjectURL(entry.url);
@@ -2226,7 +2212,7 @@
     state.notePreviewCache.clear();
   }
 
-  function resetNotePreview(hintText = '在左侧输入正文内容后，这里将实时生成标准 A4 打印预览') {
+  function resetNotePreview(hintText = '输入标题或正文即可预览') {
     if (state.notePreviewAbort) {
       state.notePreviewAbort.abort();
       state.notePreviewAbort = null;
@@ -2240,8 +2226,8 @@
     $('#note-preview-placeholder').classList.remove('hidden');
     $('#note-preview-pager').classList.add('hidden');
     const badge = $('#note-preview-badge');
-    badge.className = 'status-pill pill-muted';
-    badge.textContent = '未输入内容';
+    badge.className = 'status-pill pill-busy hidden';
+    badge.textContent = '';
   }
 
   function applyNotePreviewView(url, curPage, totalPages) {
@@ -2268,14 +2254,14 @@
     }
   }
 
-  async function renderNotePreview() {
+  async function renderNotePreview(retryCount = 0) {
+    const title = $('#note-title').value.trim();
     const text = $('#note-text').value;
-    if (!text.trim()) {
+    if (!title && !text.trim()) {
       resetNotePreview();
       return;
     }
 
-    const title = $('#note-title').value.trim();
     const fontSize = parseInt($('#note-fontsize').value, 10) || 12;
     const reqPage = state.notePreviewPage;
     const cacheKey = `${title}\u0000${fontSize}\u0000${reqPage}\u0000${text}`;
@@ -2308,19 +2294,21 @@
         signal: controller.signal,
       });
 
+      if (controller.signal.aborted || state.notePreviewAbort !== controller) return;
+
       if (res.status === 401) {
         $('#login-overlay').classList.remove('hidden');
         return;
       }
       if (!res.ok) {
         const d = await res.json().catch(() => ({}));
-        throw new Error(d.detail || '生成预览失败');
+        throw new Error(d.detail || `生成预览失败 (${res.status})`);
       }
 
       const totalPages = Math.max(1, parseInt(res.headers.get('X-Total-Pages') || '1', 10));
       const curPage = Math.max(0, Math.min(parseInt(res.headers.get('X-Current-Page') || '0', 10), totalPages - 1));
       const blob = await res.blob();
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || state.notePreviewAbort !== controller) return;
 
       const url = URL.createObjectURL(blob);
       state.notePreviewCache.set(cacheKey, { url, curPage, totalPages });
@@ -2333,27 +2321,57 @@
 
       applyNotePreviewView(url, curPage, totalPages);
     } catch (err) {
-      if (err && err.name === 'AbortError') return;
+      if (
+        controller.signal.aborted ||
+        state.notePreviewAbort !== controller ||
+        (err && err.name === 'AbortError')
+      ) {
+        return;
+      }
+      // 遇到临时网络抖动自动静默重试一次，提升弱网/公网预览成功率
+      if (retryCount < 1 && hasNoteContent()) {
+        setTimeout(() => {
+          if (state.notePreviewAbort === controller && hasNoteContent()) {
+            renderNotePreview(retryCount + 1);
+          }
+        }, 450);
+        return;
+      }
       badge.className = 'status-pill pill-warn';
       badge.textContent = '预览失败';
-      toast(err.message || '生成预览失败', 'error', badge);
+      toast((err && err.message) || '生成预览失败', 'error', badge);
     }
   }
 
   function scheduleNotePreview(resetPage = false) {
     if (resetPage) state.notePreviewPage = 0;
     if (state.notePreviewTimer) clearTimeout(state.notePreviewTimer);
-    if (!$('#note-text').value.trim()) {
+    if (!hasNoteContent()) {
       resetNotePreview();
       return;
     }
+    const badge = $('#note-preview-badge');
+    if (badge.classList.contains('hidden')) {
+      badge.className = 'status-pill pill-busy';
+      badge.textContent = '渲染预览中...';
+    }
     state.notePreviewTimer = setTimeout(() => {
       renderNotePreview();
-    }, 260);
+    }, 320);
   }
 
   ['#note-title', '#note-text'].forEach((sel) => {
-    $(sel).addEventListener('input', () => scheduleNotePreview(false));
+    const el = $(sel);
+    el.addEventListener('compositionstart', () => { state.noteComposing = true; });
+    el.addEventListener('compositionend', () => {
+      state.noteComposing = false;
+      scheduleNotePreview(false);
+    });
+    el.addEventListener('input', () => {
+      if (!state.noteComposing) {
+        scheduleNotePreview(false);
+      }
+    });
   });
   $('#note-fontsize').addEventListener('change', () => scheduleNotePreview(true));
 
@@ -2373,14 +2391,20 @@
   $('#note-print-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const btn = $('#btn-submit-note');
+    const title = $('#note-title').value.trim();
+    const text = $('#note-text').value;
+    if (!title && !text.trim()) {
+      toast('请输入标题或正文内容', 'error', btn);
+      return;
+    }
     btn.disabled = true;
     try {
       await apiFetch('/api/print/text', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          title: $('#note-title').value.trim() || '快速便签',
-          text: $('#note-text').value,
+          title,
+          text,
           printer: $('#note-printer').value,
           font_size: parseInt($('#note-fontsize').value, 10) || 12,
           copies: parseInt($('#note-copies').value, 10) || 1,

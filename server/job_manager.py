@@ -166,7 +166,8 @@ class JobManager:
         source: str = "web",
         output_file: Optional[str] = None,
     ) -> Dict[str, Any]:
-        safe_title = (title or "快速便签").strip()[:40]
+        raw_title = (title or "").strip()[:40]
+        display_title = raw_title or "快速便签"
         job_id = uuid.uuid4().hex[:12]
         saved_path = UPLOAD_DIR / f"{job_id}_note.txt"
         saved_path.write_text(text, encoding="utf-8")
@@ -174,8 +175,8 @@ class JobManager:
         job: Dict[str, Any] = {
             "id": job_id,
             "kind": "text",
-            "filename": f"{safe_title}.txt",
-            "note_title": safe_title,
+            "filename": f"{display_title}.txt",
+            "note_title": raw_title,
             "file_path": str(saved_path),
             "printer": printer_name,
             "copies": max(1, min(99, int(copies))),
@@ -203,7 +204,7 @@ class JobManager:
             self._order.insert(0, job_id)
             self._save_history()
         self._queue.put(job_id)
-        logger.info("已入队便签打印任务 %s: %s -> %s", job_id, safe_title, printer_name)
+        logger.info("已入队便签打印任务 %s: %s -> %s", job_id, display_title, printer_name)
         return self._public_job(job)
 
     def reprint_job(self, job_id: str, printer_override: Optional[str] = None) -> Dict[str, Any]:
@@ -220,7 +221,7 @@ class JobManager:
                 text = file_path.read_text(encoding="utf-8", errors="replace")
                 return self.submit_text_job(
                     text=text,
-                    title=old.get("note_title", "快速便签"),
+                    title=old.get("note_title", ""),
                     printer_name=printer,
                     copies=old.get("copies", 1),
                     font_size=old.get("font_size", 12),

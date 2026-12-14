@@ -9,7 +9,7 @@
   <title>ForinPrint - 跨平台远程打印</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/static/styles.css?v=35" />
+  <link rel="stylesheet" href="/static/styles.css?v=36" />
 </head>
 <body>
   <!-- 登录验证遮罩（仅远端开启 PIN 密码时显示，本机始终免密） -->
@@ -61,7 +61,7 @@
       <div class="alert-banner">
         <div class="alert-banner-text">
           <strong>Windows 防火墙尚未放行 <span id="banner-port">8899</span> 端口</strong>
-          <span>手机或局域网其他电脑可能无法访问本服务，点击右侧按钮可一键完成放行。</span>
+          <span>手机或局域网其他电脑可能无法访问本服务，点击按钮即可一键完成放行。</span>
         </div>
         <button id="btn-banner-firewall" type="button" class="btn btn-primary btn-sm">一键放行防火墙</button>
       </div>
@@ -259,7 +259,7 @@
 
               <div class="form-group">
                 <label for="note-text">正文内容</label>
-                <textarea id="note-text" rows="10" placeholder="在此输入或粘贴需要打印的文字内容..." required></textarea>
+                <textarea id="note-text" rows="10" placeholder="在此输入或粘贴需要打印的文字内容..."></textarea>
               </div>
 
               <div class="form-row-2">
@@ -288,11 +288,8 @@
           <!-- 右侧：实时 A4 打印预览 -->
           <div class="card">
             <div class="card-header">
-              <div>
-                <h3>打印预览</h3>
-                <span class="hint">与实际出纸排版一致，输入内容或调整字号自动更新</span>
-              </div>
-              <span id="note-preview-badge" class="status-pill pill-muted">未输入内容</span>
+              <h3>打印预览</h3>
+              <span id="note-preview-badge" class="status-pill pill-busy hidden"></span>
             </div>
 
             <div class="preview-box">
@@ -300,7 +297,7 @@
                 <div class="a4-sheet note-a4-sheet">
                   <img id="note-preview-img" alt="便签 A4 预览" class="note-preview-img hidden" />
                   <div id="note-preview-placeholder" class="preview-placeholder">
-                    在左侧输入正文内容后，这里将实时生成标准 A4 打印预览
+                    输入标题或正文即可预览
                   </div>
                 </div>
               </div>
@@ -394,7 +391,7 @@
               <img id="qr-image" class="qr-img" alt="访问二维码" />
               <div id="access-urls" class="url-list"></div>
               <div class="tip-box">
-                <strong>使用提示：</strong>同 Wi-Fi 下直接扫码即可打印；若开启了公网穿透或填入了公网地址，<strong>强烈建议在右侧设置访问密码 (PIN)</strong>，确保外网访问安全。
+                <strong>使用提示：</strong>同 Wi-Fi 下直接扫码即可打印；若开启了公网穿透或填入了公网地址，<strong>强烈建议在「打印服务配置」中设置访问密码 (PIN)</strong>，确保外网访问安全。
               </div>
             </div>
           </div>
@@ -441,7 +438,7 @@
               <div class="form-group">
                 <label for="set-cf-token">Cloudflare 固定隧道 Token <span id="cf-token-status-tag" class="muted small"></span></label>
                 <input id="set-cf-token" type="password" placeholder="可直接粘贴整行安装命令或 Token；输入 CLEAR 清除" />
-                <div class="muted small">配置后打开上方「开启公网穿透」将绑定你的固定域名，留空则使用免费随机链接</div>
+                <div class="muted small">配置后打开「开启公网穿透」开关将绑定你的固定域名，留空则使用免费随机链接</div>
               </div>
 
               <hr class="divider" />
@@ -454,7 +451,7 @@
               </div>
 
               <div class="form-group">
-                <label for="set-watch-path">监控目录路径（Windows 绝对路径）</label>
+                <label for="set-watch-path">监控目录路径</label>
                 <input id="set-watch-path" type="text" placeholder="例如 D:\OneDrive\AutoPrint" />
                 <div class="muted small">放入该目录的文档将自动打印并归档到 Printed 子目录</div>
               </div>
@@ -467,6 +464,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=35"></script>
+  <script src="/static/app.js?v=36"></script>
 </body>
 </html>

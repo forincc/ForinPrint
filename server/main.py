@@ -239,8 +239,8 @@ class LoginPayload(BaseModel):
 
 
 class TextPrintPayload(BaseModel):
-    title: str = "快速便签"
-    text: str
+    title: str = ""
+    text: str = ""
     printer: str = ""
     copies: int = 1
     font_size: int = 12
@@ -716,8 +716,8 @@ async def api_print_file(
 @app.post("/api/preview/text", dependencies=[Depends(verify_auth)])
 async def api_preview_text(payload: TextPreviewPayload):
     """按实际打印排版参数实时渲染文字便签单页 A4 预览图（轻量 JPEG），响应头 X-Total-Pages 返回总页数"""
-    if not payload.text.strip():
-        raise HTTPException(status_code=400, detail="请输入要预览的内容")
+    if not payload.text.strip() and not payload.title.strip():
+        raise HTTPException(status_code=400, detail="请输入标题或正文内容")
     font_size = max(8, min(36, int(payload.font_size)))
 
     def _render_one() -> Tuple[bytes, str, int, int]:
@@ -736,7 +736,10 @@ async def api_preview_text(payload: TextPreviewPayload):
         img_bytes, media = encode_preview_pil(page_img)
         return img_bytes, media, total_pages, actual_idx
 
-    img_bytes, media, total, idx = await asyncio.to_thread(_render_one)
+    try:
+        img_bytes, media, total, idx = await asyncio.to_thread(_render_one)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"生成预览失败: {exc}")
     return Response(
         content=img_bytes,
         media_type=media,
@@ -746,7 +749,7 @@ async def api_preview_text(payload: TextPreviewPayload):
 
 @app.post("/api/print/text", dependencies=[Depends(verify_auth)])
 def api_print_text(payload: TextPrintPayload):
-    if not payload.text.strip():
+    if not payload.text.strip() and not payload.title.strip():
         raise HTTPException(status_code=400, detail="打印内容不能为空")
     cfg = load_config()
     target_printer = _pick_printer(payload.printer, cfg)
@@ -761,7 +764,7 @@ def api_print_text(payload: TextPrintPayload):
         source="web_note",
         output_file=(payload.output_file or "").strip() or None,
     )
-    return {"ok": True, "job": job, "saved_name": saved_path.name}
+    return {"ok": True, "job": job}
 
 
 @app.get("/api/jobs", dependencies=[Depends(verify_auth)])
