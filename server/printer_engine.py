@@ -1286,6 +1286,58 @@ def prepare_image_for_box(
     return img, (offset_x, offset_y, offset_x + target_w, offset_y + target_h)
 
 
+def _cups_socket_args() -> List[str]:
+    if Path("/run/cups/cups.sock").exists():
+        return ["-h", "/run/cups/cups.sock"]
+    if Path("/var/run/cups/cups.sock").exists():
+        return ["-h", "/var/run/cups/cups.sock"]
+    return []
+
+
+def _wait_cups_job_done(printer_name: str, lp_stdout: str, timeout_sec: float = 180.0) -> None:
+    """
+    等待 CUPS 后台真正完成渲染与下发打印（避免 lp 刚入队就返回，导致队列提前几十秒显示“已完成”）。
+    通过本地 Unix Socket 轻量轮询 lpstat -W not-completed -o，待该作业离开未完成队列即返回。
+    """
+    m = re.search(r"request id is\s+(\S+)", lp_stdout or "")
+    if not m:
+        return
+    cups_job_id = m.group(1).strip()
+    lpstat_bin = shutil.which("lpstat")
+    if not cups_job_id or not lpstat_bin:
+        return
+
+    env = {**os.environ, "LC_ALL": "C", "LANG": "C"}
+    cmd = [lpstat_bin, *_cups_socket_args(), "-W", "not-completed", "-o", printer_name]
+    deadline = time.monotonic() + max(10.0, float(timeout_sec))
+
+    # 稍等 0.4s 让 CUPS 登记队列，再每秒轮询直到作业真正打印/下发结束
+    time.sleep(0.4)
+    while time.monotonic() < deadline:
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                env=env,
+            )
+            if proc.returncode != 0:
+                return
+            still_active = any(
+                line.strip().startswith(f"{cups_job_id} ") or line.strip() == cups_job_id
+                for line in (proc.stdout or "").splitlines()
+            )
+            if not still_active:
+                return
+        except Exception:
+            return
+        time.sleep(1.0)
+
+
 def print_pdf_direct_cups(
     printer_name: str,
     pdf_path: Path,
@@ -1310,6 +1362,7 @@ def print_pdf_direct_cups(
     safe_title = re.sub(r"[\r\n]+", " ", (job_title or "ForinPrint")).strip()[:80] or "ForinPrint"
     cmd = [
         lp_bin,
+        *_cups_socket_args(),
         "-d",
         printer_name,
         "-n",
@@ -1353,6 +1406,7 @@ def print_pdf_direct_cups(
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()
         raise RuntimeError(f"CUPS 提交打印失败: {err or f'退出码 {proc.returncode}'}")
+    _wait_cups_job_done(printer_name, proc.stdout or "")
     return len(indices) * copies, total_pages
 
 
@@ -1494,6 +1548,7 @@ def print_images_cups(
         safe_title = re.sub(r"[\r\n]+", " ", (job_title or "ForinPrint")).strip()[:80] or "ForinPrint"
         cmd = [
             lp_bin,
+            *_cups_socket_args(),
             "-d",
             printer_name,
             "-n",
@@ -1516,6 +1571,7 @@ def print_images_cups(
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or "").strip()
             raise RuntimeError(f"CUPS 提交打印失败: {err or f'退出码 {proc.returncode}'}")
+        _wait_cups_job_done(printer_name, proc.stdout or "")
     return len(composed_pages) * copies
 
 
