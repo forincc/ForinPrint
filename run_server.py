@@ -99,12 +99,17 @@ def create_tray_icon_image(size: int = 64) -> Image.Image:
 
 
 def _can_bind_port(host: str, port: int) -> bool:
-    """真实探测能否独占绑定指定端口（兼容 Windows 保留端口段与其他进程占用检测）"""
+    """真实探测能否绑定指定端口（Windows 独占检测；Linux 启用 SO_REUSEADDR 避免重启 TIME_WAIT 误判顺延端口）"""
     bind_host = host or "0.0.0.0"
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             try:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        elif os.name != "nt":
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             except OSError:
                 pass
         try:
