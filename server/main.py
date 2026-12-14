@@ -38,6 +38,7 @@ from .printer_engine import (
     encode_preview_pil,
     generate_preview_image,
     get_file_info_and_preview,
+    has_office_converter,
     list_printers,
     prewarm_preview_pages,
     render_text_page,
@@ -394,6 +395,7 @@ def _build_system_info_dict(cfg: Dict[str, Any], is_local: bool) -> Dict[str, An
         "configured_public_url": cfg.get("public_url", ""),
         "supported_exts": sorted(ALL_SUPPORTED_EXTS),
         "max_upload_mb": cfg.get("max_upload_mb", 50),
+        "has_office_converter": has_office_converter(),
     }
 
 

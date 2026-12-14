@@ -1334,3 +1334,70 @@ textarea {
     padding: 11px 2px;
   }
 }
+
+/* 离屏浏览器本地 Word / Excel 渲染舞台（用于无 Office 主机时的离线预览与直出打印） */
+.local-office-stage {
+  position: fixed;
+  left: -100000px;
+  top: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: #ffffff;
+  color: #111827;
+}
+
+.local-office-stage .fp-docx-wrapper {
+  background: #ffffff !important;
+  padding: 0 !important;
+  display: block !important;
+}
+
+.local-office-stage .fp-docx-wrapper > section.fp-docx {
+  box-shadow: none !important;
+  margin: 0 !important;
+  background: #ffffff !important;
+}
+
+.fp-xlsx-sheet {
+  background: #ffffff;
+  color: #111827;
+  padding: 28px 26px;
+  box-sizing: border-box;
+  font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif;
+}
+
+.fp-xlsx-title {
+  font-size: 16px;
+  font-weight: 700;
+  text-align: center;
+  margin: 0 0 14px;
+  color: #0f172a;
+}
+
+.fp-xlsx-table-wrap {
+  width: 100%;
+  overflow: visible;
+}
+
+.fp-xlsx-sheet table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #111827;
+}
+
+.fp-xlsx-sheet td,
+.fp-xlsx-sheet th {
+  border: 1px solid #cbd5e1;
+  padding: 5px 8px;
+  vertical-align: middle;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+.fp-xlsx-sheet tr:first-child td,
+.fp-xlsx-sheet th {
+  background: #f8fafc;
+  font-weight: 600;
+}

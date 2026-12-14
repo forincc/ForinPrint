@@ -13,6 +13,11 @@
     localPdfDoc: null,
     localPdfPageCache: new Map(),
     localPdfRenderSeq: 0,
+    localOfficePages: [],
+    localOfficeStage: null,
+    localOfficePageCache: new Map(),
+    localOfficeRenderSeq: 0,
+    hasOfficeConverter: false,
     fileSessionSeq: 0,
     preUploadSeq: 0,
     preUpload: null,
@@ -278,6 +283,7 @@
 
   function applySystemInfo(info) {
     applyLocalhostVisibility(Boolean(info.is_localhost));
+    state.hasOfficeConverter = Boolean(info.has_office_converter);
     $('#host-subtitle').textContent = `${info.hostname} · ${info.os}`;
     if (!state.isLocalhost) {
       return;
@@ -780,6 +786,34 @@
     return name.endsWith('.pdf') || file.type === 'application/pdf';
   }
 
+  function isLocalDocxFile(file) {
+    if (!file) return false;
+    return (file.name || '').toLowerCase().endsWith('.docx');
+  }
+
+  function isLocalExcelFile(file) {
+    if (!file) return false;
+    return /\.(xlsx|xls)$/.test((file.name || '').toLowerCase());
+  }
+
+  function isUnsupportedLegacyOffice(file) {
+    if (!file) return false;
+    return /\.(doc|ppt|pptx|rtf)$/.test((file.name || '').toLowerCase());
+  }
+
+  function cleanupLocalOffice() {
+    state.localOfficeRenderSeq += 1;
+    state.localOfficePageCache.forEach((url) => {
+      if (url && url.startsWith('blob:')) URL.revokeObjectURL(url);
+    });
+    state.localOfficePageCache.clear();
+    state.localOfficePages = [];
+    if (state.localOfficeStage) {
+      state.localOfficeStage.remove();
+      state.localOfficeStage = null;
+    }
+  }
+
   function revokeLocalPreviewUrl() {
     if (state.localPreviewUrl) {
       URL.revokeObjectURL(state.localPreviewUrl);
@@ -825,6 +859,7 @@
     abortPreUpload();
     revokeLocalPreviewUrl();
     cleanupLocalPdf();
+    cleanupLocalOffice();
     state.localFile = null;
     state.fullSavedName = null;
     state.fullSavedDpi = null;
@@ -879,6 +914,233 @@
       throw new Error('PDF 裁切引擎初始化失败');
     }
     return window.PDFLib;
+  }
+
+  async function ensureHtml2Canvas() {
+    if (!window.html2canvas) {
+      await loadScriptOnce('/static/vendor/html2canvas.min.js');
+    }
+    if (!window.html2canvas) {
+      throw new Error('页面渲染引擎初始化失败');
+    }
+    return window.html2canvas;
+  }
+
+  async function ensureDocxPreview() {
+    if (!window.JSZip) {
+      await loadScriptOnce('/static/vendor/jszip.min.js');
+    }
+    if (!window.docx) {
+      await loadScriptOnce('/static/vendor/docx-preview.min.js');
+    }
+    if (!window.docx || typeof window.docx.renderAsync !== 'function') {
+      throw new Error('Word 离线预览引擎初始化失败');
+    }
+    return window.docx;
+  }
+
+  async function ensureSheetJs() {
+    if (!window.XLSX) {
+      await loadScriptOnce('/static/vendor/xlsx.mini.min.js');
+    }
+    if (!window.XLSX || typeof window.XLSX.read !== 'function') {
+      throw new Error('Excel 离线预览引擎初始化失败');
+    }
+    return window.XLSX;
+  }
+
+  function buildLocalOfficeSlices(containerEl, isLandscapeDefault = false) {
+    const slices = [];
+    const sections = Array.from(containerEl.querySelectorAll('section.fp-docx, section.fp-xlsx-sheet'));
+    const targets = sections.length > 0 ? sections : [containerEl];
+
+    targets.forEach((sec) => {
+      const rect = sec.getBoundingClientRect();
+      const totalW = Math.max(300, Math.round(rect.width || sec.scrollWidth || (isLandscapeDefault ? 1123 : 794)));
+      const totalH = Math.max(300, Math.round(rect.height || sec.scrollHeight || (isLandscapeDefault ? 794 : 1123)));
+      const isLand = sec.dataset.landscape === '1' || totalW > totalH * 1.05;
+      const stdPageH = Math.round(isLand ? (totalW * 210) / 297 : (totalW * 297) / 210);
+
+      if (totalH <= stdPageH * 1.15) {
+        slices.push({
+          el: sec,
+          yOffset: 0,
+          sliceH: totalH,
+          totalW,
+          isLandscape: isLand,
+        });
+      } else {
+        let y = 0;
+        while (y < totalH - 20) {
+          const h = Math.min(stdPageH, totalH - y);
+          slices.push({
+            el: sec,
+            yOffset: y,
+            sliceH: h,
+            totalW,
+            isLandscape: isLand,
+          });
+          y += stdPageH;
+        }
+      }
+    });
+    return slices;
+  }
+
+  async function prepareLocalOfficeDocument(file, sessionSeq) {
+    const isDocx = isLocalDocxFile(file);
+    const stage = document.createElement('div');
+    stage.className = 'local-office-stage';
+    document.body.appendChild(stage);
+    state.localOfficeStage = stage;
+
+    const rawBytes = await file.arrayBuffer();
+    if (sessionSeq !== state.fileSessionSeq) return [];
+
+    if (isDocx) {
+      const [docxLib] = await Promise.all([ensureDocxPreview(), ensureHtml2Canvas()]);
+      if (sessionSeq !== state.fileSessionSeq) return [];
+      stage.style.width = '900px';
+      await docxLib.renderAsync(rawBytes, stage, null, {
+        className: 'fp-docx',
+        inWrapper: true,
+        ignoreWidth: false,
+        ignoreHeight: false,
+        breakPages: true,
+        ignoreLastRenderedPageBreak: true,
+        experimental: true,
+      });
+      // 等待内嵌图片加载完毕
+      const imgs = Array.from(stage.querySelectorAll('img'));
+      await Promise.all(
+        imgs.map((im) => (im.complete ? Promise.resolve() : new Promise((r) => { im.onload = r; im.onerror = r; })))
+      );
+      if (sessionSeq !== state.fileSessionSeq) return [];
+      return buildLocalOfficeSlices(stage, false);
+    }
+
+    // Excel (.xlsx / .xls)
+    const [XLSX] = await Promise.all([ensureSheetJs(), ensureHtml2Canvas()]);
+    if (sessionSeq !== state.fileSessionSeq) return [];
+    const wb = XLSX.read(rawBytes, { type: 'array' });
+    const sheetNames = wb.SheetNames || [];
+    const multiSheet = sheetNames.length > 1;
+
+    sheetNames.forEach((sName) => {
+      const ws = wb.Sheets[sName];
+      if (!ws || !ws['!ref']) return;
+      const range = XLSX.utils.decode_range(ws['!ref']);
+      const colCount = Math.max(1, range.e.c - range.s.c + 1);
+      const isLand = colCount >= 7;
+      const sheetW = isLand ? 1123 : 794;
+
+      const sec = document.createElement('section');
+      sec.className = 'fp-xlsx-sheet';
+      sec.dataset.landscape = isLand ? '1' : '0';
+      sec.style.width = `${sheetW}px`;
+
+      if (multiSheet) {
+        const h = document.createElement('div');
+        h.className = 'fp-xlsx-title';
+        h.textContent = sName;
+        sec.appendChild(h);
+      }
+
+      const wrap = document.createElement('div');
+      wrap.className = 'fp-xlsx-table-wrap';
+      wrap.innerHTML = XLSX.utils.sheet_to_html(ws, { editable: false });
+      sec.appendChild(wrap);
+      stage.appendChild(sec);
+
+      // 若列数极多超出页面宽度，等比收窄表格使其完整显示在纸面内不截断
+      const tbl = wrap.querySelector('table');
+      if (tbl) {
+        const innerW = sheetW - 52;
+        const actualW = tbl.scrollWidth || innerW;
+        if (actualW > innerW + 4) {
+          const ratio = Math.max(0.42, innerW / actualW);
+          tbl.style.fontSize = `${Math.max(8, Math.round(12 * ratio * 10) / 10)}px`;
+          tbl.style.tableLayout = 'fixed';
+          tbl.style.width = `${innerW}px`;
+        }
+      }
+    });
+
+    if (sessionSeq !== state.fileSessionSeq) return [];
+    if (!stage.children.length) {
+      throw new Error('该 Excel 文件内容为空');
+    }
+    return buildLocalOfficeSlices(stage, false);
+  }
+
+  async function renderLocalOfficeSliceToBlob(slice, scale = 1.25, quality = 0.86) {
+    const h2c = await ensureHtml2Canvas();
+    const canvas = await h2c(slice.el, {
+      scale,
+      x: 0,
+      y: slice.yOffset,
+      width: slice.totalW,
+      height: slice.sliceH,
+      windowWidth: slice.totalW,
+      windowHeight: Math.max(slice.sliceH, slice.el.scrollHeight || slice.sliceH),
+      backgroundColor: '#ffffff',
+      useCORS: true,
+      logging: false,
+    });
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality));
+    if (!blob) throw new Error('渲染文档页面失败');
+    return { blob, widthPx: canvas.width, heightPx: canvas.height, isLandscape: slice.isLandscape };
+  }
+
+  async function renderLocalOfficePageToUrl(pageIndex) {
+    if (state.localOfficePageCache.has(pageIndex)) {
+      return state.localOfficePageCache.get(pageIndex);
+    }
+    const slice = state.localOfficePages[pageIndex];
+    if (!slice) throw new Error('页面索引超出范围');
+    const { blob } = await renderLocalOfficeSliceToBlob(slice, 1.2, 0.84);
+    const url = URL.createObjectURL(blob);
+    if (state.localOfficePageCache.size >= 16) {
+      const oldestKey = state.localOfficePageCache.keys().next().value;
+      const oldestUrl = state.localOfficePageCache.get(oldestKey);
+      if (oldestUrl && oldestUrl.startsWith('blob:')) URL.revokeObjectURL(oldestUrl);
+      state.localOfficePageCache.delete(oldestKey);
+    }
+    state.localOfficePageCache.set(pageIndex, url);
+    return url;
+  }
+
+  async function buildLocalOfficePrintFile(file, indices, dpiVal) {
+    const printScale = parseInt(dpiVal || '300', 10) >= 600 ? 2.8 : 2.2;
+    if (indices.length === 1) {
+      const slice = state.localOfficePages[indices[0]];
+      const { blob } = await renderLocalOfficeSliceToBlob(slice, printScale, 0.90);
+      const outName = file.name.replace(/\.(docx|xlsx|xls)$/i, '') + `_p${indices[0] + 1}.jpg`;
+      return new File([blob], outName, { type: 'image/jpeg', lastModified: file.lastModified });
+    }
+    const PDFLib = await ensurePdfLib();
+    const outDoc = await PDFLib.PDFDocument.create();
+    for (const idx of indices) {
+      const slice = state.localOfficePages[idx];
+      const { blob, isLandscape } = await renderLocalOfficeSliceToBlob(slice, printScale, 0.88);
+      const jpgBytes = await blob.arrayBuffer();
+      const jpgImg = await outDoc.embedJpg(jpgBytes);
+      const pageW = isLandscape ? 842 : 595;
+      const pageH = isLandscape ? 595 : 842;
+      const p = outDoc.addPage([pageW, pageH]);
+      const scale = Math.min(pageW / jpgImg.width, pageH / jpgImg.height);
+      const drawW = jpgImg.width * scale;
+      const drawH = jpgImg.height * scale;
+      p.drawImage(jpgImg, {
+        x: (pageW - drawW) / 2,
+        y: (pageH - drawH) / 2,
+        width: drawW,
+        height: drawH,
+      });
+    }
+    const outBytes = await outDoc.save();
+    const pdfName = file.name.replace(/\.(docx|xlsx|xls)$/i, '') + '.pdf';
+    return new File([outBytes], pdfName, { type: 'application/pdf', lastModified: file.lastModified });
   }
 
   function parsePageRangeLocal(pageRange, totalPages) {
@@ -1149,6 +1411,18 @@
             renderLocalPdfPageToUrl(docRef, nextP).catch(() => {});
           }
         }, 50);
+      }
+      return;
+    }
+    if (info.mode === 'local-office' && state.localOfficePages.length > 1) {
+      const nextP = currentPage + 1;
+      if (nextP < info.total_pages && !state.localOfficePageCache.has(nextP)) {
+        const mySeq = state.fileSessionSeq;
+        setTimeout(() => {
+          if (mySeq === state.fileSessionSeq) {
+            renderLocalOfficePageToUrl(nextP).catch(() => {});
+          }
+        }, 80);
       }
       return;
     }
@@ -1492,7 +1766,82 @@
       return;
     }
 
-    // 3. Office / TXT / TIFF：服务端解析预览
+    // 2.5 无 Office 主机下的 Word (.docx) / Excel (.xlsx/.xls)：浏览器本地离线渲染预览，打印时直出高清页
+    const canLocalOffice = isLocalDocxFile(file) || isLocalExcelFile(file);
+    if (canLocalOffice && !state.hasOfficeConverter) {
+      state.localFile = file;
+      state.uploadedFile = {
+        mode: 'local-office',
+        filename: file.name,
+        size: file.size,
+        type: 'office',
+        total_pages: 0,
+        previewable: true,
+      };
+      dropZone.classList.add('hidden');
+      $('#file-preview-box').classList.remove('hidden');
+      $('#btn-clear-file').classList.remove('hidden');
+      $('#preview-filename').textContent = file.name;
+      updatePreviewFileInfo();
+      $('#preview-img').classList.add('hidden');
+      $('#preview-pager').classList.add('hidden');
+      $('#preview-placeholder').textContent = '正在加载预览...';
+      $('#preview-placeholder').classList.remove('hidden');
+      $('#btn-submit-file').disabled = true;
+      setUniformMargins(0);
+
+      (async () => {
+        try {
+          const slices = await prepareLocalOfficeDocument(file, sessionSeq);
+          if (sessionSeq !== state.fileSessionSeq) return;
+          if (!slices || slices.length === 0) {
+            throw new Error('文档无可预览页面');
+          }
+          state.localOfficePages = slices;
+          state.uploadedFile.total_pages = slices.length;
+          updatePreviewFileInfo();
+          $('#btn-submit-file').disabled = false;
+          await renderPreviewPage();
+        } catch (err) {
+          if (sessionSeq !== state.fileSessionSeq) return;
+          cleanupLocalOffice();
+          state.uploadedFile.previewable = false;
+          $('#preview-placeholder').textContent = (err && err.message) || '该文档本地解析失败，建议导出为 PDF 后打印';
+          $('#preview-placeholder').classList.remove('hidden');
+          $('#preview-img').classList.add('hidden');
+          $('#btn-submit-file').disabled = true;
+        }
+      })();
+
+      fileInput.value = '';
+      return;
+    }
+
+    // 2.6 无 Office 主机下的老旧二进制 .doc / .ppt / .pptx：即时友好提示，避免无意义上传
+    if (isUnsupportedLegacyOffice(file) && !state.hasOfficeConverter) {
+      state.uploadedFile = {
+        mode: 'unsupported-office',
+        filename: file.name,
+        size: file.size,
+        type: 'office',
+        total_pages: 0,
+        previewable: false,
+      };
+      dropZone.classList.add('hidden');
+      $('#file-preview-box').classList.remove('hidden');
+      $('#btn-clear-file').classList.remove('hidden');
+      $('#preview-filename').textContent = file.name;
+      updatePreviewFileInfo();
+      $('#preview-img').classList.add('hidden');
+      $('#preview-pager').classList.add('hidden');
+      $('#preview-placeholder').textContent = '当前打印主机未安装 Office，暂不支持 .doc / .ppt 格式，建议另存为 .docx 或导出 PDF 后打印';
+      $('#preview-placeholder').classList.remove('hidden');
+      $('#btn-submit-file').disabled = true;
+      fileInput.value = '';
+      return;
+    }
+
+    // 3. Office (主机已装 Office) / TXT / TIFF：服务端解析预览
     state.isUploading = true;
     statusText.textContent = '正在加载预览...';
     overlay.classList.remove('hidden');
@@ -1506,6 +1855,44 @@
           : '正在加载预览...';
       });
       if (sessionSeq !== state.fileSessionSeq) return;
+
+      // 若主机虽然探测到部分 Office 但当前文件转换失败（如只装 Word 未装 Excel），自动无缝回退浏览器本地离线渲染
+      if (info.previewable === false && (isLocalDocxFile(file) || isLocalExcelFile(file))) {
+        overlay.classList.add('hidden');
+        state.localFile = file;
+        state.uploadedFile = {
+          mode: 'local-office',
+          filename: file.name,
+          size: file.size,
+          type: 'office',
+          total_pages: 0,
+          previewable: true,
+        };
+        dropZone.classList.add('hidden');
+        $('#file-preview-box').classList.remove('hidden');
+        $('#btn-clear-file').classList.remove('hidden');
+        $('#preview-filename').textContent = file.name;
+        updatePreviewFileInfo();
+        $('#preview-img').classList.add('hidden');
+        $('#preview-pager').classList.add('hidden');
+        $('#preview-placeholder').textContent = '正在加载预览...';
+        $('#preview-placeholder').classList.remove('hidden');
+        setUniformMargins(0);
+        try {
+          const slices = await prepareLocalOfficeDocument(file, sessionSeq);
+          if (sessionSeq !== state.fileSessionSeq) return;
+          if (slices && slices.length > 0) {
+            state.localOfficePages = slices;
+            state.uploadedFile.total_pages = slices.length;
+            updatePreviewFileInfo();
+            $('#btn-submit-file').disabled = false;
+            await renderPreviewPage();
+            return;
+          }
+        } catch (_) {
+          cleanupLocalOffice();
+        }
+      }
 
       state.uploadedFile = info;
       state.uploadedFile.filename = file.name;
@@ -1565,13 +1952,51 @@
       try {
         const url = await renderLocalPdfPageToUrl(docRef, targetPage);
         if (seq !== state.localPdfRenderSeq || state.localPdfDoc !== docRef) return;
+        if (info.mode === 'local-office' && state.localOfficePages.length > 0) {
+      const seq = ++state.localOfficeRenderSeq;
+      const targetPage = state.previewPage;
+      try {
+        const url = await renderLocalOfficePageToUrl(targetPage);
+        if (seq !== state.localOfficeRenderSeq) return;
         holder.classList.add('hidden');
+        imgEl.classList.remove('hidden');
+        imgEl.src = url;
+        prefetchNeighborPages(info, targetPage);
+      } catch (_) {
+        if (seq !== state.localOfficeRenderSeq) return;
+        holder.textContent = '当前页预览加载失败';
+        holder.classList.remove('hidden');
+        imgEl.classList.add('hidden');
+      }
+      return;
+    }
+
+    holder.classList.add('hidden');
         imgEl.classList.remove('hidden');
         imgEl.src = url;
         prefetchNeighborPages(info, targetPage);
       } catch (_) {
         if (seq !== state.localPdfRenderSeq) return;
         holder.textContent = '当前页本地渲染失败，仍可直接提交打印';
+        holder.classList.remove('hidden');
+        imgEl.classList.add('hidden');
+      }
+      return;
+    }
+
+    if (info.mode === 'local-office' && state.localOfficePages.length > 0) {
+      const seq = ++state.localOfficeRenderSeq;
+      const targetPage = state.previewPage;
+      try {
+        const url = await renderLocalOfficePageToUrl(targetPage);
+        if (seq !== state.localOfficeRenderSeq) return;
+        holder.classList.add('hidden');
+        imgEl.classList.remove('hidden');
+        imgEl.src = url;
+        prefetchNeighborPages(info, targetPage);
+      } catch (_) {
+        if (seq !== state.localOfficeRenderSeq) return;
+        holder.textContent = '当前页预览加载失败';
         holder.classList.remove('hidden');
         imgEl.classList.add('hidden');
       }
@@ -1667,7 +2092,14 @@
       let directUploadFile = null;
       let resolvedSavedName = null;
 
-      if (info.type === 'pdf' && state.localFile) {
+      if (info.mode === 'local-office' && state.localFile && state.localOfficePages.length > 0) {
+        const indices = parsePageRangeLocal(rawPageRange, info.total_pages);
+        const isSubset = indices.length < info.total_pages;
+        setSendPct(0);
+        directUploadFile = await buildLocalOfficePrintFile(state.localFile, indices, curDpi);
+        effectivePageRange = '';
+        displayFilename = isSubset ? `${info.filename} (第${rawPageRange}页)` : info.filename;
+      } else if (info.type === 'pdf' && state.localFile) {
         const hasTotal = info.total_pages > 0;
         const indices = hasTotal ? parsePageRangeLocal(rawPageRange, info.total_pages) : null;
         const isSubset = Boolean(indices && info.total_pages > 1 && indices.length < info.total_pages);

@@ -673,6 +673,39 @@ def render_text_to_images(
     return [_draw_text_page_from_layout(layout, i) for i in range(len(layout["page_slices"]))]
 
 
+@functools.lru_cache(maxsize=1)
+def has_office_converter() -> bool:
+    """快速探测本机是否安装了可用于 Office 转 PDF 的软件（不启动任何进程，结果缓存）"""
+    if shutil.which("soffice") or shutil.which("libreoffice"):
+        return True
+    for candidate in (
+        r"C:\Program Files\LibreOffice\program\soffice.exe",
+        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+        "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+    ):
+        if Path(candidate).exists():
+            return True
+    if os.name == "nt":
+        try:
+            import winreg
+
+            for prog_id in (
+                "Word.Application",
+                "KWPS.Application",
+                "WPS.Application",
+                "Excel.Application",
+                "KET.Application",
+            ):
+                try:
+                    with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, prog_id):
+                        return True
+                except OSError:
+                    continue
+        except Exception:
+            pass
+    return False
+
+
 def convert_office_to_pdf(input_path: Path, output_pdf: Path) -> bool:
     """将 Office 文档静默转为 PDF（Microsoft Office COM -> WPS COM -> LibreOffice CLI）"""
     ext = input_path.suffix.lower()
