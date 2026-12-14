@@ -422,7 +422,8 @@ WantedBy=multi-user.target
 EOF
 
   systemctl daemon-reload
-  systemctl enable --now forinprint-led.service
+  systemctl enable forinprint-led.service
+  systemctl restart forinprint-led.service
   echo "  -> 玩客云智能状态灯服务已启动"
 else
   echo "  -> 未检测到 RGB 前面板 LED，跳过状态灯配置"
