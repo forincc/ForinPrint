@@ -117,17 +117,20 @@ if lsusb 2>/dev/null | grep -qi "03f0:2b17"; then
   fi
 fi
 
-# 无论当前是否插着 HP 1020，都预置开机 & USB 热插拔自动下发固件服务
+# 无论当前是否插着 HP 1020，都预置开机 & USB 热插拔自动下发固件服务（先检测 FWVER 防止重复灌入导致黄绿灯交替闪）
 cat > /usr/local/bin/hp1020-load-fw.sh <<'EOF'
 #!/usr/bin/env bash
 sleep 3
 FW="/usr/share/foo2zjs/firmware/sihp1020.dl"
 [ -s "$FW" ] || exit 0
-if lsusb 2>/dev/null | grep -qi "03f0:2b17"; then
-  PRN="$(lpstat -v 2>/dev/null | awk '/LaserJet.*1020/{sub(/:$/, "", $3); print $3; exit}')"
-  PRN="${PRN:-HP-LaserJet-1020}"
-  /usr/bin/lp -d "$PRN" -o raw "$FW" >/dev/null 2>&1 || true
+lsusb 2>/dev/null | grep -qi "03f0:2b17" || exit 0
+# 若打印机已存在 FWVER 说明固件已在内存中，切勿重复下发（重复下发会导致 HP 1020 黄绿灯交替报错）
+if lpinfo -l -v 2>/dev/null | grep -A 8 -i "LaserJet.*1020" | grep -qi "FWVER:"; then
+  exit 0
 fi
+PRN="$(lpstat -v 2>/dev/null | awk '/LaserJet.*1020/{sub(/:$/, "", $3); print $3; exit}')"
+PRN="${PRN:-HP-LaserJet-1020}"
+/usr/bin/lp -d "$PRN" -o raw "$FW" >/dev/null 2>&1 || true
 EOF
 chmod +x /usr/local/bin/hp1020-load-fw.sh
 
@@ -151,7 +154,7 @@ WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
 systemctl enable hp1020-fw.service
-# 若当前已插好打印机且有固件，顺手灌一次
+# 仅在打印机未加载固件时自动灌一次，避免重复下发
 /usr/local/bin/hp1020-load-fw.sh >/dev/null 2>&1 || true
 
 # ==================== 4. Python 虚拟环境与轻量依赖 ====================
@@ -304,14 +307,14 @@ def fetch_json(endpoint):
 
 
 def has_network_link():
-    """直接读取内核物理网卡链路状态，拔掉网线 5 秒内瞬间感知（零网络开销）"""
+    """仅检测真实物理网卡（eth*/en*/wlan*/wl*）的链路 carrier 状态，过滤虚拟隧道接口"""
     net_root = Path("/sys/class/net")
     if not net_root.is_dir():
         return True
     checked_any = False
     for iface in net_root.iterdir():
         name = iface.name
-        if name == "lo" or name.startswith(("docker", "veth", "br-", "virbr", "tun", "tap")):
+        if not name.startswith(("eth", "en", "wlan", "wl")):
             continue
         carrier_file = iface / "carrier"
         oper_file = iface / "operstate"
