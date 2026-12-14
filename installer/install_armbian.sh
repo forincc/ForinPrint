@@ -303,7 +303,36 @@ def fetch_json(endpoint):
         return json.loads(resp.read().decode("utf-8"))
 
 
+def has_network_link():
+    """直接读取内核物理网卡链路状态，拔掉网线 5 秒内瞬间感知（零网络开销）"""
+    net_root = Path("/sys/class/net")
+    if not net_root.is_dir():
+        return True
+    checked_any = False
+    for iface in net_root.iterdir():
+        name = iface.name
+        if name == "lo" or name.startswith(("docker", "veth", "br-", "virbr", "tun", "tap")):
+            continue
+        carrier_file = iface / "carrier"
+        oper_file = iface / "operstate"
+        checked_any = True
+        try:
+            if carrier_file.exists():
+                if carrier_file.read_text().strip() == "1":
+                    return True
+                continue
+            if oper_file.exists() and oper_file.read_text().strip() == "up":
+                return True
+        except OSError:
+            continue
+    return not checked_any
+
+
 def detect_state():
+    # 0. 物理网线断开 / 无网络链路 -> 立即红灯
+    if not has_network_link():
+        return "error"
+
     try:
         boot = fetch_json("/api/bootstrap")
     except Exception:

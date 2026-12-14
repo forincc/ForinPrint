@@ -944,6 +944,8 @@ class CloudflareTunnelManager:
         fatal_error = ""
         last_err_line = ""
         last_any_line = ""
+        active_conns = set()
+        conn_idx_re = re.compile(r"connindex=(\d+)", re.IGNORECASE)
         try:
             assert proc.stdout is not None
             for raw_line in proc.stdout:
@@ -956,7 +958,7 @@ class CloudflareTunnelManager:
                 low = line.lower()
 
                 # 记录关键日志便于排错（隐藏 Token）
-                if any(k in low for k in (" err ", "error=", "failed", "invalid", "unauthorized", "registered")):
+                if any(k in low for k in (" err ", "error=", "failed", "invalid", "unauthorized", "registered", "unregister")):
                     logger.info("[cloudflared] %s", line[:240])
 
                 if any(
@@ -975,13 +977,34 @@ class CloudflareTunnelManager:
                     last_err_line = line[:160]
 
                 if is_named:
+                    m_idx = conn_idx_re.search(line)
+                    idx_key = m_idx.group(1) if m_idx else "0"
                     if "registered tunnel connection" in low or "connection registered" in low:
                         connected_once = True
+                        active_conns.add(idx_key)
                         with self._lock:
                             self._phase = "running"
                             self._url = fixed_url
                             self._error = ""
                         logger.info("Cloudflare 固定隧道已连接 (%s)", fixed_url or "未填固定域名")
+                    elif any(
+                        k in low
+                        for k in (
+                            "unregistering connection",
+                            "unregistered tunnel connection",
+                            "serve tunnel error",
+                            "lost connection",
+                            "connection terminated",
+                            "retrying connection",
+                            "failed to serve",
+                        )
+                    ):
+                        active_conns.discard(idx_key)
+                        if not active_conns:
+                            with self._lock:
+                                if self._phase == "running":
+                                    self._phase = "starting"
+                                    self._error = "网络波动，正在自动重连公网隧道..."
                 else:
                     match = self.URL_PATTERN.search(line)
                     if match:
@@ -992,6 +1015,20 @@ class CloudflareTunnelManager:
                             self._phase = "running"
                             self._error = ""
                         logger.info("Cloudflare 临时公网穿透已就绪: %s", url)
+                    elif any(
+                        k in low
+                        for k in (
+                            "unregistering connection",
+                            "unregistered tunnel connection",
+                            "serve tunnel error",
+                            "lost connection",
+                            "retrying connection",
+                        )
+                    ):
+                        with self._lock:
+                            if self._phase == "running":
+                                self._phase = "starting"
+                                self._error = "网络波动，正在自动重连公网隧道..."
         except Exception as exc:
             if not self._cancel_event.is_set():
                 last_err_line = str(exc)
