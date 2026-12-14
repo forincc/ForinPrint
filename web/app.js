@@ -1133,6 +1133,7 @@
       dpi: curDpi,
       status: 'preparing',
       progress: 0,
+      onProgress: null,
       savedName: null,
       xhr: null,
       promise: null,
@@ -1156,6 +1157,9 @@
           (pct) => {
             if (isStale()) return;
             task.progress = pct;
+            if (typeof task.onProgress === 'function') {
+              task.onProgress(pct);
+            }
           },
           (xhr) => {
             task.xhr = xhr;
@@ -1213,6 +1217,7 @@
       dpi: '',
       status: 'preparing',
       progress: 0,
+      onProgress: null,
       savedName: null,
       xhr: null,
       promise: null,
@@ -1236,6 +1241,9 @@
           (pct) => {
             if (isStale()) return;
             task.progress = pct;
+            if (typeof task.onProgress === 'function') {
+              task.onProgress(pct);
+            }
           },
           (xhr) => {
             task.xhr = xhr;
@@ -1385,7 +1393,7 @@
       updatePreviewFileInfo();
       $('#preview-img').classList.add('hidden');
       $('#preview-pager').classList.add('hidden');
-      $('#preview-placeholder').textContent = '正在加载本地预览...';
+      $('#preview-placeholder').textContent = '正在加载预览...';
       $('#preview-placeholder').classList.remove('hidden');
       $('#btn-submit-file').disabled = false;
       setUniformMargins(0);
@@ -1435,7 +1443,7 @@
 
     // 3. Office / TXT / TIFF：服务端解析预览
     state.isUploading = true;
-    statusText.textContent = `正在上传 ${file.name}...`;
+    statusText.textContent = '正在加载预览...';
     overlay.classList.remove('hidden');
 
     try {
@@ -1443,8 +1451,8 @@
       fd.append('file', file, file.name);
       const info = await postFormWithProgress('/api/upload', fd, (pct) => {
         statusText.textContent = pct < 100
-          ? `正在上传 ${file.name} (${pct}%)...`
-          : '正在解析文档与生成预览...';
+          ? `正在加载预览 (${pct}%)...`
+          : '正在加载预览...';
       });
       if (sessionSeq !== state.fileSessionSeq) return;
 
@@ -1583,11 +1591,20 @@
       state.pageRangeTimer = null;
     }
 
-    const overlay = $('#upload-status-overlay');
-    const statusText = $('#upload-status-text');
     btn.disabled = true;
     const origText = btn.textContent;
-    btn.textContent = '正在提交任务...';
+    const setSendPct = (pct) => {
+      const n = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+      btn.textContent = `发送中 ${n}%`;
+    };
+    setSendPct(0);
+
+    let boundTask = null;
+    const bindPreUploadProgress = (task) => {
+      boundTask = task;
+      setSendPct(task.progress || 0);
+      task.onProgress = (pct) => setSendPct(pct);
+    };
 
     try {
       const m = getMargins();
@@ -1605,50 +1622,41 @@
         const isSubset = Boolean(indices && info.total_pages > 1 && indices.length < info.total_pages);
 
         if (state.fullSavedName) {
-          // 整份 PDF 已提前传完：0ms 直接下发，绝不重复上传
+          // 整份 PDF 已提前传完：直接下发，绝不重复上传
           resolvedSavedName = state.fullSavedName;
         } else if (isSubset) {
           const subsetKey = indices.join(',');
           const pu = state.preUpload;
           if (pu && pu.kind === 'subset' && pu.subsetKey === subsetKey && pu.status === 'done' && pu.savedName) {
-            // 所需页面子集已提前预传完毕：0ms 秒打
             resolvedSavedName = pu.savedName;
             effectivePageRange = '';
             displayFilename = `${info.filename} (第${rawPageRange}页)`;
           } else if (pu && pu.kind === 'subset' && pu.subsetKey === subsetKey && (pu.status === 'preparing' || pu.status === 'uploading')) {
-            // 正在后台预传同一组选中页：直接等待其完成，不重传
-            btn.textContent = '等待选中页上传...';
-            statusText.textContent = `正在发送选中的 ${indices.length} 页...`;
-            overlay.classList.remove('hidden');
+            bindPreUploadProgress(pu);
             resolvedSavedName = await pu.promise;
             effectivePageRange = '';
             displayFilename = `${info.filename} (第${rawPageRange}页)`;
           } else {
-            // 整份上传尚未完成或之前预传的是其他页码：立刻取消之前的上传，裁切并只发送需要的页面
+            // 整份上传尚未完成或之前预传的是其他页码：立刻取消之前的上传，静默裁切并只发送需要的页面
             abortPreUpload();
-            btn.textContent = '正在裁切选中页...';
-            statusText.textContent = `已取消整份上传，正在裁切选中的 ${indices.length} 页...`;
-            overlay.classList.remove('hidden');
+            setSendPct(0);
             try {
               directUploadFile = await extractPdfPagesLocal(state.localFile, indices);
               effectivePageRange = '';
               displayFilename = `${info.filename} (第${rawPageRange}页)`;
             } catch (_) {
-              // 加密 PDF 无法裁切时自动回退上传原文件
               directUploadFile = state.localFile;
               effectivePageRange = rawPageRange;
             }
           }
         } else {
-          // 打印全部页：若后台整份预上传正在跑则直接等待其完成，否则立即上传
           const pu = state.preUpload;
           if (pu && pu.kind === 'full' && (pu.status === 'preparing' || pu.status === 'uploading')) {
-            btn.textContent = '等待预上传完成...';
-            statusText.textContent = `正在完成上传 (${pu.progress}%)...`;
-            overlay.classList.remove('hidden');
+            bindPreUploadProgress(pu);
             resolvedSavedName = await pu.promise;
           } else {
             abortPreUpload();
+            setSendPct(0);
             directUploadFile = state.localFile;
           }
         }
@@ -1661,15 +1669,11 @@
           (state.localFile.size < 1.5 * 1024 * 1024 || state.preUpload.dpi === curDpi) &&
           (state.preUpload.status === 'preparing' || state.preUpload.status === 'uploading')
         ) {
-          btn.textContent = '等待图片上传...';
-          statusText.textContent = `正在完成图片上传 (${state.preUpload.progress}%)...`;
-          overlay.classList.remove('hidden');
+          bindPreUploadProgress(state.preUpload);
           resolvedSavedName = await state.preUpload.promise;
         } else {
           abortPreUpload();
-          btn.textContent = '正在优化图片...';
-          statusText.textContent = `正在发送 ${info.filename}...`;
-          overlay.classList.remove('hidden');
+          setSendPct(0);
           directUploadFile = await optimizeImageForUpload(state.localFile);
         }
       } else {
@@ -1700,12 +1704,8 @@
       let resp;
       if (directUploadFile) {
         state.isUploading = true;
-        overlay.classList.remove('hidden');
         resp = await postFormWithProgress('/api/print/file', fd, (pct) => {
-          btn.textContent = pct < 100 ? `正在发送 (${pct}%)...` : '正在提交打印机...';
-          statusText.textContent = pct < 100
-            ? `正在发送待打印文件 (${pct}%)...`
-            : '发送完成，正在加入打印队列...';
+          setSendPct(pct);
         });
         if (directUploadFile === state.localFile && resp && resp.saved_name) {
           state.fullSavedName = resp.saved_name;
@@ -1714,21 +1714,21 @@
           updatePreviewFileInfo();
         }
       } else {
-        btn.textContent = '正在提交任务...';
+        setSendPct(100);
         resp = await apiFetch('/api/print/file', { method: 'POST', body: fd });
       }
 
-      toast('已加入打印队列，即将开始出纸', 'success', btn);
+      toast('已提交打印', 'success', btn);
       await loadJobs();
     } catch (err) {
       if (err && err.message !== '上传已取消') {
         toast(err.message, 'error', btn);
       }
     } finally {
+      if (boundTask) boundTask.onProgress = null;
       state.isUploading = Boolean(
         state.preUpload && (state.preUpload.status === 'preparing' || state.preUpload.status === 'uploading')
       );
-      overlay.classList.add('hidden');
       btn.disabled = !state.uploadedFile;
       btn.textContent = origText;
     }
@@ -1904,7 +1904,7 @@
           grayscale: true,
         }),
       });
-      toast('便签已提交打印', 'success', btn);
+      toast('已提交打印', 'success', btn);
       await loadJobs();
     } catch (err) {
       toast(err.message, 'error', btn);
