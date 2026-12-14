@@ -1052,7 +1052,7 @@
 
       xhr.upload.onprogress = (ev) => {
         if (ev.lengthComputable && ev.total > 0 && typeof onProgress === 'function') {
-          onProgress(Math.min(100, Math.round((ev.loaded / ev.total) * 100)));
+          onProgress(Math.min(99, Math.round((ev.loaded / ev.total) * 100)));
         }
       };
 
@@ -1705,7 +1705,7 @@
       if (directUploadFile) {
         state.isUploading = true;
         resp = await postFormWithProgress('/api/print/file', fd, (pct) => {
-          setSendPct(pct);
+          setSendPct(Math.min(99, pct));
         });
         if (directUploadFile === state.localFile && resp && resp.saved_name) {
           state.fullSavedName = resp.saved_name;
@@ -1714,12 +1714,12 @@
           updatePreviewFileInfo();
         }
       } else {
-        setSendPct(100);
+        setSendPct(99);
         resp = await apiFetch('/api/print/file', { method: 'POST', body: fd });
       }
 
       toast('已提交打印', 'success', btn);
-      await loadJobs();
+      loadJobs().catch(() => {});
     } catch (err) {
       if (err && err.message !== '上传已取消') {
         toast(err.message, 'error', btn);
@@ -1905,7 +1905,7 @@
         }),
       });
       toast('已提交打印', 'success', btn);
-      await loadJobs();
+      loadJobs().catch(() => {});
     } catch (err) {
       toast(err.message, 'error', btn);
     } finally {
