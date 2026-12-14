@@ -1338,6 +1338,222 @@ def _wait_cups_job_done(printer_name: str, lp_stdout: str, timeout_sec: float = 
         time.sleep(1.0)
 
 
+_FOO2ZJS_PROFILE_CACHE: Dict[str, Optional[Dict[str, Any]]] = {}
+
+
+def _detect_foo2zjs_profile(printer_name: str) -> Optional[Dict[str, Any]]:
+    """
+    自动检测 CUPS 打印机是否为 foo2zjs 机型（如 HP LaserJet 1018/1020/1020 Plus），
+    并从 /etc/cups/ppd/<name>.ppd 读取精确的 -z 型号与 -P 开关。
+    """
+    if printer_name in _FOO2ZJS_PROFILE_CACHE:
+        return _FOO2ZJS_PROFILE_CACHE[printer_name]
+
+    foo2zjs_bin = shutil.which("foo2zjs")
+    ppd_path = Path("/etc/cups/ppd") / f"{printer_name}.ppd"
+    if not foo2zjs_bin or not ppd_path.is_file():
+        _FOO2ZJS_PROFILE_CACHE[printer_name] = None
+        return None
+
+    try:
+        head_text = ppd_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        _FOO2ZJS_PROFILE_CACHE[printer_name] = None
+        return None
+
+    m_cmd = re.search(r'\*FoomaticRIPCommandLine:\s*"([^"]+)"', head_text)
+    if not m_cmd or "foo2zjs" not in m_cmd.group(1):
+        _FOO2ZJS_PROFILE_CACHE[printer_name] = None
+        return None
+
+    cmd_tpl = m_cmd.group(1)
+    m_z = re.search(r"-z(\d+)", cmd_tpl)
+    profile = {
+        "bin": foo2zjs_bin,
+        "z_model": m_z.group(1) if m_z else "1",
+        "no_start_plane": (" -P" in f" {cmd_tpl}"),
+    }
+    _FOO2ZJS_PROFILE_CACHE[printer_name] = profile
+    return profile
+
+
+def _image_to_a4_600dpi_pbm_bytes(img: Image.Image) -> bytes:
+    """将任意单页 A4 图像快速转为标准 600x600 DPI (4960x7016) 1-bit P4 raw PBM"""
+    target_w, target_h = 4960, 7016
+    work = img
+    if work.mode == "1":
+        b1 = work
+    else:
+        if work.mode != "L":
+            work = work.convert("L")
+        # 若原图比目标小（如 200/300 DPI），先在低分辨率做误差扩散半色调（极快且层次细腻），再近邻整数级放大到 600 DPI
+        b1 = work.convert("1")
+
+    if b1.size == (target_w, target_h):
+        final_pbm = b1
+    elif abs(b1.width - target_w) <= 8 and abs(b1.height - target_h) <= 8:
+        # 仅差 1~8 像素（例如 4961 vs 4960），直接裁剪/贴齐，零缩放开销
+        final_pbm = Image.new("1", (target_w, target_h), 1)
+        crop_w = min(b1.width, target_w)
+        crop_h = min(b1.height, target_h)
+        final_pbm.paste(b1.crop((0, 0, crop_w, crop_h)), (0, 0))
+    else:
+        scale = min(target_w / b1.width, target_h / b1.height)
+        nw = max(1, int(round(b1.width * scale)))
+        nh = max(1, int(round(b1.height * scale)))
+        resized = b1.resize((nw, nh), Image.Resampling.NEAREST)
+        if resized.size == (target_w, target_h):
+            final_pbm = resized
+        else:
+            final_pbm = Image.new("1", (target_w, target_h), 1)
+            final_pbm.paste(resized, ((target_w - nw) // 2, (target_h - nh) // 2))
+
+    buf = io.BytesIO()
+    final_pbm.save(buf, format="PPM")
+    return buf.getvalue()
+
+
+def _send_pbm_pages_via_foo2zjs(
+    printer_name: str,
+    profile: Dict[str, Any],
+    pbm_chunks: List[bytes],
+    copies: int,
+    job_title: str,
+) -> bool:
+    """将多页 P4 PBM 直接通过 foo2zjs 编码为 ZjStream 并经 CUPS raw 秒发打印机（绕过 Ghostscript）"""
+    lp_bin = shutil.which("lp")
+    if not lp_bin or not pbm_chunks:
+        return False
+
+    foo_cmd = [
+        profile["bin"],
+        f"-z{profile['z_model']}",
+        "-p9",
+        "-r600x600",
+        "-g4960x7016",
+        "-n1",
+    ]
+    if profile.get("no_start_plane"):
+        foo_cmd.append("-P")
+
+    with tempfile.TemporaryDirectory(prefix="fp_zjs_") as td:
+        zjs_path = Path(td) / "job.zjs"
+        with open(zjs_path, "wb") as out_fp:
+            proc_enc = subprocess.Popen(
+                foo_cmd,
+                stdin=subprocess.PIPE,
+                stdout=out_fp,
+                stderr=subprocess.PIPE,
+            )
+            assert proc_enc.stdin is not None
+            try:
+                for chunk in pbm_chunks:
+                    proc_enc.stdin.write(chunk)
+                proc_enc.stdin.close()
+            except Exception:
+                proc_enc.kill()
+                return False
+            _, enc_err = proc_enc.communicate(timeout=90)
+            if proc_enc.returncode != 0:
+                return False
+
+        if not zjs_path.is_file() or zjs_path.stat().st_size < 64:
+            return False
+
+        safe_title = re.sub(r"[\r\n]+", " ", (job_title or "ForinPrint")).strip()[:80] or "ForinPrint"
+        lp_cmd = [
+            lp_bin,
+            *_cups_socket_args(),
+            "-d",
+            printer_name,
+            "-n",
+            str(max(1, min(99, int(copies)))),
+            "-o",
+            "raw",
+            "-t",
+            safe_title,
+            str(zjs_path),
+        ]
+        proc_lp = subprocess.run(
+            lp_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+        if proc_lp.returncode != 0:
+            return False
+        _wait_cups_job_done(printer_name, proc_lp.stdout or "")
+        return True
+
+
+def _try_print_pdf_foo2zjs(
+    printer_name: str,
+    pdf_path: Path,
+    indices: List[int],
+    copies: int,
+    orientation: str,
+    job_title: str,
+) -> bool:
+    """针对 foo2zjs 机型用 pdftoppm -mono 直接输出 600 DPI 点阵并编码 ZjStream，彻底跳过 Ghostscript"""
+    profile = _detect_foo2zjs_profile(printer_name)
+    pdftoppm_bin = shutil.which("pdftoppm")
+    if not profile or not pdftoppm_bin:
+        return False
+
+    try:
+        pbm_chunks: List[bytes] = []
+        with tempfile.TemporaryDirectory(prefix="fp_pbm_") as td:
+            for idx in indices:
+                page_num = idx + 1
+                out_prefix = Path(td) / f"p_{page_num}"
+                proc = subprocess.run(
+                    [
+                        pdftoppm_bin,
+                        "-mono",
+                        "-r",
+                        "600",
+                        "-f",
+                        str(page_num),
+                        "-l",
+                        str(page_num),
+                        "-singlefile",
+                        str(pdf_path),
+                        str(out_prefix),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=60,
+                )
+                out_pbm = out_prefix.with_suffix(".pbm")
+                if proc.returncode != 0 or not out_pbm.is_file():
+                    return False
+
+                with Image.open(out_pbm) as raw_pbm:
+                    need_rot = False
+                    if orientation == "landscape":
+                        need_rot = True
+                    elif orientation == "auto" and raw_pbm.width > raw_pbm.height:
+                        need_rot = True
+                    if need_rot:
+                        work = raw_pbm.rotate(90, expand=True)
+                        pbm_chunks.append(_image_to_a4_600dpi_pbm_bytes(work))
+                    elif raw_pbm.size == (4960, 7016):
+                        pbm_chunks.append(out_pbm.read_bytes())
+                    else:
+                        pbm_chunks.append(_image_to_a4_600dpi_pbm_bytes(raw_pbm))
+                try:
+                    out_pbm.unlink()
+                except OSError:
+                    pass
+
+        return _send_pbm_pages_via_foo2zjs(printer_name, profile, pbm_chunks, copies, job_title)
+    except Exception:
+        return False
+
+
 def print_pdf_direct_cups(
     printer_name: str,
     pdf_path: Path,
@@ -1347,8 +1563,9 @@ def print_pdf_direct_cups(
     job_title: str = "ForinPrint",
 ) -> Tuple[int, int]:
     """
-    CUPS 原生 PDF 直通快车道：跳过 pdftoppm 光栅化与 Pillow 重打包，直接把原始矢量 PDF 交给 CUPS。
-    在玩客云等 ARM 设备上可将 PDF 打印响应从 15~25 秒缩短至 1 秒以内，且文字更锐利。
+    CUPS 原生 PDF 快车道：
+    - 若目标为 foo2zjs 机型（如 HP LaserJet 1020），优先用 pdftoppm -mono + foo2zjs 零 Ghostscript 直出；
+    - 其他机型直接将原始矢量 PDF 交由 CUPS 处理。
     返回: (实打页数, 文档总页数)
     """
     lp_bin = shutil.which("lp")
@@ -1358,6 +1575,9 @@ def print_pdf_direct_cups(
     copies = max(1, min(99, int(copies)))
     total_pages = _get_pdf_total_pages(pdf_path)
     indices = parse_page_range(page_range, total_pages)
+
+    if _try_print_pdf_foo2zjs(printer_name, pdf_path, indices, copies, orientation, job_title):
+        return len(indices) * copies, total_pages
 
     safe_title = re.sub(r"[\r\n]+", " ", (job_title or "ForinPrint")).strip()[:80] or "ForinPrint"
     cmd = [
@@ -1541,6 +1761,16 @@ def print_images_cups(
         out_path.parent.mkdir(parents=True, exist_ok=True)
         _save_pdf(out_path)
         return len(composed_pages) * copies
+
+    # 若目标为 foo2zjs 机型（如 HP LaserJet 1020），直接跳过 PDF + Ghostscript，半色调转 PBM 经 foo2zjs 秒发
+    foo_profile = _detect_foo2zjs_profile(printer_name)
+    if foo_profile is not None:
+        try:
+            pbm_chunks = [_image_to_a4_600dpi_pbm_bytes(pg) for pg in composed_pages]
+            if _send_pbm_pages_via_foo2zjs(printer_name, foo_profile, pbm_chunks, copies, job_title):
+                return len(composed_pages) * copies
+        except Exception:
+            pass
 
     with tempfile.TemporaryDirectory(prefix="fp_cups_") as td:
         tmp_pdf = Path(td) / "job.pdf"
