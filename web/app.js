@@ -579,6 +579,15 @@
       }
     });
 
+    // 仅检测到 1 台打印机时隐藏“目标打印机”下拉框，减少冗余占用；多于 1 台时自动恢复显示
+    const hideSinglePrinter = state.printers.length === 1;
+    const filePrinterGroup = $('#file-printer-group');
+    const notePrinterGroup = $('#note-printer-group');
+    const noteMetaRow = $('#note-meta-row');
+    if (filePrinterGroup) filePrinterGroup.classList.toggle('hidden', hideSinglePrinter);
+    if (notePrinterGroup) notePrinterGroup.classList.toggle('hidden', hideSinglePrinter);
+    if (noteMetaRow) noteMetaRow.classList.toggle('single-col', hideSinglePrinter);
+
     updatePrinterBadge();
   }
 

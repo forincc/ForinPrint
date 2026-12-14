@@ -783,6 +783,10 @@ body {
   gap: 12px;
 }
 
+.form-row-2.single-col {
+  grid-template-columns: 1fr;
+}
+
 .form-group {
   display: flex;
   flex-direction: column;

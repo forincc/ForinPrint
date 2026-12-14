@@ -9,7 +9,7 @@
   <title>ForinPrint - 跨平台远程打印</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/static/styles.css?v=37" />
+  <link rel="stylesheet" href="/static/styles.css?v=38" />
 </head>
 <body>
   <!-- 登录验证遮罩（仅远端开启 PIN 密码时显示，本机始终免密） -->
@@ -136,9 +136,9 @@
             </div>
 
             <form id="file-print-form" class="form-stack">
-              <div class="form-group">
+              <div id="file-printer-group" class="form-group">
                 <label for="file-printer">目标打印机</label>
-                <select id="file-printer" required></select>
+                <select id="file-printer"></select>
               </div>
 
               <div class="form-row-2">
@@ -246,10 +246,10 @@
               </div>
             </div>
             <form id="note-print-form" class="form-stack">
-              <div class="form-row-2">
-                <div class="form-group">
+              <div id="note-meta-row" class="form-row-2">
+                <div id="note-printer-group" class="form-group">
                   <label for="note-printer">目标打印机</label>
-                  <select id="note-printer" required></select>
+                  <select id="note-printer"></select>
                 </div>
                 <div class="form-group">
                   <label for="note-title">文档标题（选填）</label>
@@ -464,6 +464,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=37"></script>
+  <script src="/static/app.js?v=38"></script>
 </body>
 </html>
