@@ -1,5 +1,8 @@
 (() => {
   const scriptLoadCache = new Map();
+  const BIG_PDF_SKIP_PREUPLOAD_BYTES = 8 * 1024 * 1024;
+  const FAST_RENDER_PDF_BYTES = 3 * 1024 * 1024;
+  const FAST_RENDER_MAX_PAGES = 5;
 
   const state = {
     printers: [],
@@ -951,6 +954,49 @@
     return url;
   }
 
+  async function renderPdfPageToPrintBlob(pdfDoc, pageIndex, dpiVal) {
+    const page = await pdfDoc.getPage(pageIndex + 1);
+    const baseVp = page.getViewport({ scale: 1.0 });
+    const targetDpi = parseInt(dpiVal || '300', 10) >= 600 ? 300 : 220;
+    const scale = Math.min(4.2, Math.max(1.5, targetDpi / 72));
+    const viewport = page.getViewport({ scale });
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(viewport.width));
+    canvas.height = Math.max(1, Math.round(viewport.height));
+    const ctx = canvas.getContext('2d', { alpha: false });
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    await page.render({ canvasContext: ctx, viewport }).promise;
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.90));
+    if (!blob) throw new Error('本地渲染打印页失败');
+    return { blob, widthPt: baseVp.width, heightPt: baseVp.height };
+  }
+
+  async function extractOrRenderPdfSubsetLocal(file, pdfDoc, indices, dpiVal) {
+    // 超大 PDF (>3MB) 仅打 1~5 页时，跳过纯 JS 解析整份 40MB 的 pdf-lib，直接用本地高速 CPU 的 pdf.js 渲染目标页
+    if (pdfDoc && file.size > FAST_RENDER_PDF_BYTES && indices.length >= 1 && indices.length <= FAST_RENDER_MAX_PAGES) {
+      if (indices.length === 1) {
+        const { blob } = await renderPdfPageToPrintBlob(pdfDoc, indices[0], dpiVal);
+        const outName = file.name.replace(/\.pdf$/i, '') + `_p${indices[0] + 1}.jpg`;
+        return new File([blob], outName, { type: 'image/jpeg', lastModified: file.lastModified });
+      }
+      const PDFLib = await ensurePdfLib();
+      const outDoc = await PDFLib.PDFDocument.create();
+      for (const idx of indices) {
+        const { blob, widthPt, heightPt } = await renderPdfPageToPrintBlob(pdfDoc, idx, dpiVal);
+        const jpgBytes = await blob.arrayBuffer();
+        const jpgImg = await outDoc.embedJpg(jpgBytes);
+        const p = outDoc.addPage([widthPt, heightPt]);
+        p.drawImage(jpgImg, { x: 0, y: 0, width: widthPt, height: heightPt });
+      }
+      const outBytes = await outDoc.save();
+      return new File([outBytes], file.name, { type: 'application/pdf', lastModified: file.lastModified });
+    }
+    return extractPdfPagesLocal(file, indices);
+  }
+
   async function extractPdfPagesLocal(file, indices) {
     const PDFLib = await ensurePdfLib();
     const rawBytes = await file.arrayBuffer();
@@ -1229,12 +1275,13 @@
 
     task.promise = (async () => {
       try {
-        const miniPdf = await extractPdfPagesLocal(file, indices);
+        const curDpi = $('#file-dpi') ? $('#file-dpi').value : '300';
+        const miniFile = await extractOrRenderPdfSubsetLocal(file, state.localPdfDoc, indices, curDpi);
         if (isStale()) throw new Error('上传已取消');
 
         task.status = 'uploading';
         const fd = new FormData();
-        fd.append('file', miniPdf, miniPdf.name);
+        fd.append('file', miniFile, miniFile.name);
         const res = await postFormWithProgress(
           '/api/upload?inline_preview=false',
           fd,
@@ -1287,8 +1334,11 @@
     }
 
     if (!rawRange || rawRange.toLowerCase() === 'all' || rawRange === '全部') {
-      // 用户清空页码范围回到“全部”：如果当前不是整份上传，则重新后台预传整份
-      if (!state.preUpload || state.preUpload.kind !== 'full' || state.preUpload.status === 'error') {
+      // 用户清空页码范围回到“全部”：仅对 ≤ 8MB 的常规 PDF 自动后台预传整份（避免超大 PDF 堵网）
+      if (
+        state.localFile.size <= BIG_PDF_SKIP_PREUPLOAD_BYTES &&
+        (!state.preUpload || state.preUpload.kind !== 'full' || state.preUpload.status === 'error')
+      ) {
         startBackgroundFullPreUpload(state.localFile, false, sessionSeq);
       }
       return;
@@ -1398,13 +1448,14 @@
       $('#btn-submit-file').disabled = false;
       setUniformMargins(0);
 
-      // 线 A：优先确保 pdf.js 就绪并立即在浏览器本地渲染预览，同时启动线 B 后台静默预上传
+      // 线 A：优先确保 pdf.js 就绪并立即在浏览器本地渲染预览；常规 PDF (≤ 8MB) 同步后台静默预上传，超大 PDF 待选页码或点打印时再传
       (async () => {
         try {
           const pdfjsLib = await ensurePdfJs();
           if (sessionSeq !== state.fileSessionSeq) return;
-          // 引擎就绪后立即并行启动后台静默上传，避免初次拉取引擎时被上传抢占带宽
-          startBackgroundFullPreUpload(file, false, sessionSeq);
+          if (file.size <= BIG_PDF_SKIP_PREUPLOAD_BYTES) {
+            startBackgroundFullPreUpload(file, false, sessionSeq);
+          }
           const rawBytes = await file.arrayBuffer();
           if (sessionSeq !== state.fileSessionSeq) return;
           const pdfDoc = await pdfjsLib.getDocument({ data: rawBytes }).promise;
@@ -1637,11 +1688,11 @@
             effectivePageRange = '';
             displayFilename = `${info.filename} (第${rawPageRange}页)`;
           } else {
-            // 整份上传尚未完成或之前预传的是其他页码：立刻取消之前的上传，静默裁切并只发送需要的页面
+            // 整份上传尚未完成或之前预传的是其他页码：立刻取消之前的上传，静默裁切/渲染并只发送需要的页面
             abortPreUpload();
             setSendPct(0);
             try {
-              directUploadFile = await extractPdfPagesLocal(state.localFile, indices);
+              directUploadFile = await extractOrRenderPdfSubsetLocal(state.localFile, state.localPdfDoc, indices, curDpi);
               effectivePageRange = '';
               displayFilename = `${info.filename} (第${rawPageRange}页)`;
             } catch (_) {

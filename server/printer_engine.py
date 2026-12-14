@@ -1,6 +1,7 @@
 import base64
 import functools
 import io
+import logging
 import os
 import platform
 import re
@@ -12,6 +13,8 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+logger = logging.getLogger("ForinPrint")
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
@@ -1413,16 +1416,49 @@ def _image_to_a4_600dpi_pbm_bytes(img: Image.Image) -> bytes:
     return buf.getvalue()
 
 
+def _parse_pbm_header_size(pbm_path: Path) -> Optional[Tuple[int, int]]:
+    """0 毫秒读取 P4 PBM 头部宽高，避免用 Pillow 解码 3500 万像素整图"""
+    try:
+        with open(pbm_path, "rb") as fp:
+            head = fp.read(128)
+        if not head.startswith(b"P4"):
+            return None
+        tokens: List[bytes] = []
+        i = 2
+        n = len(head)
+        while i < n and len(tokens) < 2:
+            b = head[i : i + 1]
+            if b in b" \t\r\n":
+                i += 1
+                continue
+            if b == b"#":
+                nl = head.find(b"\n", i)
+                if nl < 0:
+                    break
+                i = nl + 1
+                continue
+            j = i
+            while j < n and head[j : j + 1] not in b" \t\r\n#":
+                j += 1
+            tokens.append(head[i:j])
+            i = j
+        if len(tokens) == 2:
+            return int(tokens[0]), int(tokens[1])
+    except Exception:
+        pass
+    return None
+
+
 def _send_pbm_pages_via_foo2zjs(
     printer_name: str,
     profile: Dict[str, Any],
-    pbm_chunks: List[bytes],
+    pbm_sources: List[Any],
     copies: int,
     job_title: str,
 ) -> bool:
-    """将多页 P4 PBM 直接通过 foo2zjs 编码为 ZjStream 并经 CUPS raw 秒发打印机（绕过 Ghostscript）"""
+    """将多页 P4 PBM（bytes 或 Path 零拷贝流）直接通过 foo2zjs 编码并经 CUPS raw 秒发打印机"""
     lp_bin = shutil.which("lp")
-    if not lp_bin or not pbm_chunks:
+    if not lp_bin or not pbm_sources:
         return False
 
     foo_cmd = [
@@ -1436,6 +1472,7 @@ def _send_pbm_pages_via_foo2zjs(
     if profile.get("no_start_plane"):
         foo_cmd.append("-P")
 
+    t_enc0 = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix="fp_zjs_") as td:
         zjs_path = Path(td) / "job.zjs"
         with open(zjs_path, "wb") as out_fp:
@@ -1447,18 +1484,24 @@ def _send_pbm_pages_via_foo2zjs(
             )
             assert proc_enc.stdin is not None
             try:
-                for chunk in pbm_chunks:
-                    proc_enc.stdin.write(chunk)
+                for src in pbm_sources:
+                    if isinstance(src, Path):
+                        with open(src, "rb") as in_fp:
+                            shutil.copyfileobj(in_fp, proc_enc.stdin, 256 * 1024)
+                    else:
+                        proc_enc.stdin.write(src)
                 proc_enc.stdin.close()
             except Exception:
                 proc_enc.kill()
                 return False
-            _, enc_err = proc_enc.communicate(timeout=90)
+            _, _enc_err = proc_enc.communicate(timeout=90)
             if proc_enc.returncode != 0:
                 return False
 
-        if not zjs_path.is_file() or zjs_path.stat().st_size < 64:
+        zjs_size = zjs_path.stat().st_size if zjs_path.is_file() else 0
+        if zjs_size < 64:
             return False
+        t_enc = time.perf_counter() - t_enc0
 
         safe_title = re.sub(r"[\r\n]+", " ", (job_title or "ForinPrint")).strip()[:80] or "ForinPrint"
         lp_cmd = [
@@ -1474,6 +1517,7 @@ def _send_pbm_pages_via_foo2zjs(
             safe_title,
             str(zjs_path),
         ]
+        t_lp0 = time.perf_counter()
         proc_lp = subprocess.run(
             lp_cmd,
             stdout=subprocess.PIPE,
@@ -1486,6 +1530,15 @@ def _send_pbm_pages_via_foo2zjs(
         if proc_lp.returncode != 0:
             return False
         _wait_cups_job_done(printer_name, proc_lp.stdout or "")
+        t_lp = time.perf_counter() - t_lp0
+        logger.info(
+            "foo2zjs 极速直通完成 (%s, %d页, %.1fKB): 编码=%.2fs, 出纸等待=%.2fs",
+            printer_name,
+            len(pbm_sources),
+            zjs_size / 1024.0,
+            t_enc,
+            t_lp,
+        )
         return True
 
 
@@ -1497,14 +1550,15 @@ def _try_print_pdf_foo2zjs(
     orientation: str,
     job_title: str,
 ) -> bool:
-    """针对 foo2zjs 机型用 pdftoppm -mono 直接输出 600 DPI 点阵并编码 ZjStream，彻底跳过 Ghostscript"""
+    """针对 foo2zjs 机型用 pdftoppm -mono 直接输出 600 DPI 点阵并零拷贝送入 foo2zjs，彻底跳过 Ghostscript 与 Pillow"""
     profile = _detect_foo2zjs_profile(printer_name)
     pdftoppm_bin = shutil.which("pdftoppm")
     if not profile or not pdftoppm_bin:
         return False
 
     try:
-        pbm_chunks: List[bytes] = []
+        t0 = time.perf_counter()
+        pbm_sources: List[Any] = []
         with tempfile.TemporaryDirectory(prefix="fp_pbm_") as td:
             for idx in indices:
                 page_num = idx + 1
@@ -1531,26 +1585,31 @@ def _try_print_pdf_foo2zjs(
                 if proc.returncode != 0 or not out_pbm.is_file():
                     return False
 
-                with Image.open(out_pbm) as raw_pbm:
-                    need_rot = False
+                dims = _parse_pbm_header_size(out_pbm)
+                need_rot = False
+                if dims is not None:
+                    pw, ph = dims
                     if orientation == "landscape":
                         need_rot = True
-                    elif orientation == "auto" and raw_pbm.width > raw_pbm.height:
+                    elif orientation == "auto" and pw > ph:
                         need_rot = True
-                    if need_rot:
-                        work = raw_pbm.rotate(90, expand=True)
-                        pbm_chunks.append(_image_to_a4_600dpi_pbm_bytes(work))
-                    elif raw_pbm.size == (4960, 7016):
-                        pbm_chunks.append(out_pbm.read_bytes())
-                    else:
-                        pbm_chunks.append(_image_to_a4_600dpi_pbm_bytes(raw_pbm))
+                    # 标准竖版 A4 (如 4960x7016 / 4961x7016) 零拷贝直通给 foo2zjs，彻底跳过 Pillow 3500万像素重绘
+                    if not need_rot and 4930 <= pw <= 4990 and 6990 <= ph <= 7040:
+                        pbm_sources.append(out_pbm)
+                        continue
+
+                with Image.open(out_pbm) as raw_pbm:
+                    work = raw_pbm.rotate(90, expand=True) if need_rot else raw_pbm
+                    pbm_sources.append(_image_to_a4_600dpi_pbm_bytes(work))
                 try:
                     out_pbm.unlink()
                 except OSError:
                     pass
 
-        return _send_pbm_pages_via_foo2zjs(printer_name, profile, pbm_chunks, copies, job_title)
-    except Exception:
+            logger.info("foo2zjs PDF 点阵准备完成 (%d页): 耗时=%.2fs", len(pbm_sources), time.perf_counter() - t0)
+            return _send_pbm_pages_via_foo2zjs(printer_name, profile, pbm_sources, copies, job_title)
+    except Exception as exc:
+        logger.warning("foo2zjs PDF 直通异常，回退标准 CUPS: %s", exc)
         return False
 
 
