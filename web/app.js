@@ -669,12 +669,53 @@
     return ($('#file-color-mode') ? $('#file-color-mode').value : 'color') === 'gray';
   }
 
+  let pickerBackdropEl = null;
+
+  function ensurePickerBackdrop() {
+    if (!pickerBackdropEl) {
+      pickerBackdropEl = document.createElement('div');
+      pickerBackdropEl.className = 'picker-backdrop hidden';
+      pickerBackdropEl.addEventListener('click', (e) => {
+        e.stopPropagation();
+        closeAllPickers();
+      });
+      document.body.appendChild(pickerBackdropEl);
+    }
+    return pickerBackdropEl;
+  }
+
+  function ensureSheetHeader(triggerEl, popEl) {
+    let header = popEl.querySelector('.picker-sheet-header');
+    if (!header) {
+      header = document.createElement('div');
+      header.className = 'picker-sheet-header';
+      const titleSpan = document.createElement('span');
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'picker-sheet-close';
+      closeBtn.setAttribute('aria-label', '关闭');
+      closeBtn.textContent = '×';
+      closeBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        closeAllPickers();
+      });
+      header.appendChild(titleSpan);
+      header.appendChild(closeBtn);
+      popEl.insertBefore(header, popEl.firstChild);
+    }
+    const groupEl = triggerEl ? triggerEl.closest('.form-group') : null;
+    const labelEl = groupEl ? groupEl.querySelector('label') : null;
+    const labelText = labelEl ? labelEl.textContent.trim() : '请选择';
+    header.firstChild.textContent = labelText;
+  }
+
   function closeAllPickers() {
     $$('.picker-popover').forEach((pop) => {
       pop.classList.add('hidden');
-      pop.classList.remove('open-up');
+      pop.classList.remove('open-up', 'open-sheet');
     });
     $$('.picker-trigger').forEach((btn) => btn.setAttribute('aria-expanded', 'false'));
+    if (pickerBackdropEl) pickerBackdropEl.classList.add('hidden');
   }
 
   function positionPopoverSmart(triggerEl, popEl) {
@@ -684,14 +725,25 @@
     const searchH = searchWrap ? searchWrap.offsetHeight : 0;
 
     // 先重置为默认向下测量所需高度
-    popEl.classList.remove('open-up');
+    popEl.classList.remove('open-up', 'open-sheet');
+    if (pickerBackdropEl) pickerBackdropEl.classList.add('hidden');
     if (listEl) listEl.style.maxHeight = '260px';
 
+    const viewH = (window.visualViewport && window.visualViewport.height) || window.innerHeight;
     const rect = triggerEl.getBoundingClientRect();
     const headerH = ($('.topbar') && $('.topbar').offsetHeight) ? $('.topbar').offsetHeight : 58;
-    const spaceBelow = Math.max(0, window.innerHeight - rect.bottom - 14);
+    const spaceBelow = Math.max(0, viewH - rect.bottom - 14);
     const spaceAbove = Math.max(0, rect.top - headerH - 12);
     const desiredH = Math.min(260 + searchH + 16, popEl.scrollHeight || (260 + searchH + 16));
+
+    // 三级自适应：1) 下方够用向下展开；2) 下方不够但上方够用向上展开；3) 上下都不够（如卡在视口正中/横屏）自动升格为底部抽屉/居中浮层
+    const minComfortH = Math.min(desiredH, searchWrap ? 220 : 180);
+    if (Math.max(spaceBelow, spaceAbove) < minComfortH) {
+      ensureSheetHeader(triggerEl, popEl);
+      popEl.classList.add('open-sheet');
+      ensurePickerBackdrop().classList.remove('hidden');
+      return;
+    }
 
     const openUp = spaceBelow < desiredH && spaceAbove > spaceBelow;
     popEl.classList.toggle('open-up', openUp);

@@ -895,6 +895,85 @@ body {
   box-shadow: 0 -8px 28px rgba(15, 23, 42, 0.16);
 }
 
+/* 上下空间均不足时（如卡在视口正中、横屏或矮窗），自动降级为带轻遮罩的居中/底部浮层 */
+.picker-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 190;
+  background: rgba(15, 23, 42, 0.36);
+  backdrop-filter: blur(2px);
+  animation: fadeIn 0.14s ease;
+}
+
+.picker-popover.open-sheet {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  right: auto;
+  bottom: auto;
+  transform: translate(-50%, -50%);
+  width: min(380px, calc(100vw - 28px));
+  max-height: min(460px, 76dvh);
+  z-index: 200;
+  display: flex;
+  flex-direction: column;
+  border-radius: 16px;
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.28);
+}
+
+.picker-sheet-header {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid var(--border);
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.picker-popover.open-sheet .picker-sheet-header {
+  display: flex;
+}
+
+.picker-sheet-close {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 18px;
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.picker-sheet-close:hover {
+  background: var(--surface-alt);
+  color: var(--text);
+}
+
+.picker-popover.open-sheet .picker-list {
+  max-height: none !important;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+@media (max-width: 640px) {
+  .picker-popover.open-sheet {
+    left: 0;
+    right: 0;
+    top: auto;
+    bottom: 0;
+    transform: none;
+    width: 100%;
+    max-width: 100%;
+    max-height: 72dvh;
+    border-radius: 18px 18px 0 0;
+    padding-bottom: env(safe-area-inset-bottom, 8px);
+    box-shadow: 0 -10px 36px rgba(15, 23, 42, 0.24);
+  }
+}
+
 .select-enhanced-native {
   display: none !important;
 }
