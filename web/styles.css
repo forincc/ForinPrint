@@ -880,13 +880,31 @@ body {
   left: 0;
   right: 0;
   top: calc(100% + 4px);
-  z-index: 60;
+  z-index: 80;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 12px;
   box-shadow: 0 12px 32px rgba(15, 23, 42, 0.16);
   overflow: hidden;
-  min-width: 210px;
+  min-width: 190px;
+}
+
+.picker-popover.open-up {
+  top: auto;
+  bottom: calc(100% + 4px);
+  box-shadow: 0 -8px 28px rgba(15, 23, 42, 0.16);
+}
+
+.select-enhanced-native {
+  display: none !important;
+}
+
+.picker-trigger[aria-expanded="true"] .picker-arrow {
+  transform: rotate(180deg);
+}
+
+.picker-arrow {
+  transition: transform 0.16s ease;
 }
 
 .picker-search-wrap {

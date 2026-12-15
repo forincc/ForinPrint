@@ -574,6 +574,7 @@
         opt.value = '';
         opt.textContent = '未检测到打印机';
         el.appendChild(opt);
+        syncEnhancedSelect(el);
         return;
       }
       state.printers.forEach((p) => {
@@ -589,6 +590,7 @@
       } else if (state.defaultPrinter) {
         el.value = state.defaultPrinter;
       }
+      syncEnhancedSelect(el);
     });
 
     // 仅检测到 1 台打印机时隐藏“目标打印机”下拉框，减少冗余占用；多于 1 台时自动恢复显示
@@ -668,8 +670,125 @@
   }
 
   function closeAllPickers() {
-    $$('.picker-popover').forEach((pop) => pop.classList.add('hidden'));
+    $$('.picker-popover').forEach((pop) => {
+      pop.classList.add('hidden');
+      pop.classList.remove('open-up');
+    });
     $$('.picker-trigger').forEach((btn) => btn.setAttribute('aria-expanded', 'false'));
+  }
+
+  function positionPopoverSmart(triggerEl, popEl) {
+    if (!triggerEl || !popEl) return;
+    const listEl = popEl.querySelector('.picker-list');
+    const searchWrap = popEl.querySelector('.picker-search-wrap');
+    const searchH = searchWrap ? searchWrap.offsetHeight : 0;
+
+    // 先重置为默认向下测量所需高度
+    popEl.classList.remove('open-up');
+    if (listEl) listEl.style.maxHeight = '260px';
+
+    const rect = triggerEl.getBoundingClientRect();
+    const headerH = ($('.topbar') && $('.topbar').offsetHeight) ? $('.topbar').offsetHeight : 58;
+    const spaceBelow = Math.max(0, window.innerHeight - rect.bottom - 14);
+    const spaceAbove = Math.max(0, rect.top - headerH - 12);
+    const desiredH = Math.min(260 + searchH + 16, popEl.scrollHeight || (260 + searchH + 16));
+
+    const openUp = spaceBelow < desiredH && spaceAbove > spaceBelow;
+    popEl.classList.toggle('open-up', openUp);
+
+    const avail = openUp ? spaceAbove : spaceBelow;
+    if (listEl) {
+      const listMax = Math.max(120, Math.min(260, avail - searchH - 14));
+      listEl.style.maxHeight = `${listMax}px`;
+    }
+  }
+
+  // ==================== 全站统一自定义下拉增强器（所有 <select> 共用一致 UI 与智能上下翻转） ====================
+
+  const enhancedSelectMap = new WeakMap();
+
+  function syncEnhancedSelect(sel) {
+    if (!sel) return;
+    const meta = enhancedSelectMap.get(sel);
+    if (!meta) return;
+    const { lblEl, listEl } = meta;
+    const opts = Array.from(sel.options || []);
+    const selectedOpt = opts.find((o) => o.value === sel.value) || opts[0];
+    lblEl.textContent = selectedOpt ? selectedOpt.textContent : '';
+
+    listEl.innerHTML = opts.map((o) => {
+      const active = o.value === sel.value;
+      return `<button type="button" class="picker-item${active ? ' active' : ''}" data-sel-val="${escapeHtml(o.value)}">
+        <span class="picker-item-text">${escapeHtml(o.textContent)}</span>
+        ${active ? '<span>✓</span>' : ''}
+      </button>`;
+    }).join('');
+
+    listEl.querySelectorAll('.picker-item').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const nextVal = btn.dataset.selVal;
+        if (sel.value !== nextVal) {
+          sel.value = nextVal;
+          sel.dispatchEvent(new Event('input', { bubbles: true }));
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        syncEnhancedSelect(sel);
+        closeAllPickers();
+      });
+    });
+  }
+
+  function enhanceAllSelects() {
+    $$('select').forEach((sel) => {
+      if (enhancedSelectMap.has(sel)) {
+        syncEnhancedSelect(sel);
+        return;
+      }
+      const wrap = document.createElement('div');
+      wrap.className = 'picker-root select-picker-wrap';
+      sel.parentNode.insertBefore(wrap, sel);
+      wrap.appendChild(sel);
+      sel.classList.add('select-enhanced-native');
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'picker-trigger';
+      btn.setAttribute('aria-expanded', 'false');
+      const lbl = document.createElement('span');
+      lbl.className = 'picker-trigger-text';
+      const arrow = document.createElement('span');
+      arrow.className = 'picker-arrow';
+      btn.appendChild(lbl);
+      btn.appendChild(arrow);
+
+      const pop = document.createElement('div');
+      pop.className = 'picker-popover hidden';
+      const list = document.createElement('div');
+      list.className = 'picker-list';
+      pop.appendChild(list);
+
+      wrap.appendChild(btn);
+      wrap.appendChild(pop);
+
+      enhancedSelectMap.set(sel, { btnEl: btn, lblEl: lbl, popEl: pop, listEl: list });
+
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const willOpen = pop.classList.contains('hidden');
+        closeAllPickers();
+        if (willOpen) {
+          syncEnhancedSelect(sel);
+          pop.classList.remove('hidden');
+          btn.setAttribute('aria-expanded', 'true');
+          positionPopoverSmart(btn, pop);
+        }
+      });
+      pop.addEventListener('click', (e) => e.stopPropagation());
+      sel.addEventListener('change', () => syncEnhancedSelect(sel));
+
+      syncEnhancedSelect(sel);
+    });
   }
 
   function renderGroupedPickerList(listEl, items, currentId, query, onSelect) {
@@ -806,6 +925,7 @@
         resSel.value = caps.default_resolution || caps.resolutions[0].id;
       }
       state.fileResolution = resSel.value;
+      syncEnhancedSelect(resSel);
     }
 
     const colorGroup = $('#file-color-group');
@@ -820,6 +940,7 @@
       } else {
         state.fileColorMode = 'gray';
       }
+      syncEnhancedSelect(colorSel);
     }
 
     const dupGroup = $('#file-duplex-group');
@@ -838,6 +959,7 @@
       } else {
         state.fileDuplex = 'one-sided';
       }
+      syncEnhancedSelect(dupSel);
     }
 
     const advRow = $('#file-advanced-row');
@@ -873,6 +995,7 @@
         resSel.value = caps.default_resolution || caps.resolutions[0].id;
       }
       state.noteResolution = resSel.value;
+      syncEnhancedSelect(resSel);
     }
 
     const dupGroup = $('#note-duplex-group');
@@ -892,6 +1015,7 @@
       } else {
         state.noteDuplex = 'one-sided';
       }
+      syncEnhancedSelect(dupSel);
     }
     if (extraRow) {
       extraRow.classList.toggle('single-col', !caps.supports_duplex);
@@ -925,14 +1049,16 @@
       const willOpen = pop.classList.contains('hidden');
       closeAllPickers();
       if (willOpen) {
-        pop.classList.remove('hidden');
-        btn.setAttribute('aria-expanded', 'true');
         if (searchSel && $(searchSel)) {
           $(searchSel).value = '';
-          refreshPickerViews();
+        }
+        refreshPickerViews();
+        pop.classList.remove('hidden');
+        btn.setAttribute('aria-expanded', 'true');
+        positionPopoverSmart(btn, pop);
+        // 仅桌面端自动聚焦搜索框，避免手机端一展开下拉就被软键盘顶起遮挡列表
+        if (searchSel && $(searchSel) && window.innerWidth > 820) {
           setTimeout(() => $(searchSel).focus(), 30);
-        } else {
-          refreshPickerViews();
         }
       }
     });
@@ -942,6 +1068,7 @@
   if ($('#search-file-paper')) $('#search-file-paper').addEventListener('input', refreshPickerViews);
   if ($('#search-note-paper')) $('#search-note-paper').addEventListener('input', refreshPickerViews);
   document.addEventListener('click', closeAllPickers);
+  window.addEventListener('resize', closeAllPickers);
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') closeAllPickers();
   });
@@ -1024,6 +1151,8 @@
     $('#set-default-dpi').value = String(s.default_dpi || 300);
     $('#set-default-grayscale').checked = Boolean(s.default_grayscale);
     $('#set-default-printer').value = s.default_printer || state.defaultPrinter;
+    syncEnhancedSelect($('#set-default-dpi'));
+    syncEnhancedSelect($('#set-default-printer'));
     $('#set-watch-enabled').checked = Boolean(s.watch_folder_enabled);
     $('#set-watch-path').value = s.watch_folder_path || '';
     $('#set-public-url').value = s.public_url || '';
@@ -3045,5 +3174,6 @@
     }
   }, 1800);
 
+  enhanceAllSelects();
   checkAuthAndBoot();
 })();
