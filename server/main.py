@@ -42,6 +42,7 @@ from .printer_engine import (
     list_printers,
     prewarm_preview_pages,
     render_text_page,
+    resolve_printer_paper_dims,
 )
 from .system_win import (
     awake_keeper,
@@ -245,6 +246,10 @@ class TextPrintPayload(BaseModel):
     copies: int = 1
     font_size: int = 12
     grayscale: bool = True
+    paper_size: str = ""
+    media_type: str = ""
+    resolution: str = ""
+    duplex: str = "one-sided"
     output_file: Optional[str] = None
 
 
@@ -253,6 +258,10 @@ class TextPreviewPayload(BaseModel):
     text: str = ""
     font_size: int = 12
     page: int = 0
+    printer: str = ""
+    paper_size: str = ""
+    paper_width_mm: Optional[float] = None
+    paper_height_mm: Optional[float] = None
 
 
 class SettingsPayload(BaseModel):
@@ -664,6 +673,10 @@ async def api_print_file(
     fit_mode: str = Form(default="fit"),
     grayscale: bool = Form(default=True),
     dpi: int = Form(default=300),
+    paper_size: str = Form(default=""),
+    media_type: str = Form(default=""),
+    resolution: str = Form(default=""),
+    duplex: str = Form(default="one-sided"),
     margin_top: Optional[float] = Form(default=None),
     margin_bottom: Optional[float] = Form(default=None),
     margin_left: Optional[float] = Form(default=None),
@@ -709,16 +722,25 @@ async def api_print_file(
         margin_right=margin_right,
         source=source,
         output_file=output_file.strip() or None,
+        paper_size=paper_size,
+        media_type=media_type,
+        resolution=resolution,
+        duplex=duplex,
     )
     return {"ok": True, "job": job, "saved_name": saved_path.name}
 
 
 @app.post("/api/preview/text", dependencies=[Depends(verify_auth)])
 async def api_preview_text(payload: TextPreviewPayload):
-    """按实际打印排版参数实时渲染文字便签单页 A4 预览图（轻量 JPEG），响应头 X-Total-Pages 返回总页数"""
+    """按实际打印纸张尺寸与排版参数实时渲染文字便签单页预览图，响应头 X-Total-Pages 返回总页数"""
     if not payload.text.strip() and not payload.title.strip():
         raise HTTPException(status_code=400, detail="请输入标题或正文内容")
     font_size = max(8, min(36, int(payload.font_size)))
+    if payload.paper_width_mm and payload.paper_height_mm:
+        pw_mm = float(payload.paper_width_mm)
+        ph_mm = float(payload.paper_height_mm)
+    else:
+        pw_mm, ph_mm, _ = resolve_printer_paper_dims(payload.printer, payload.paper_size)
 
     def _render_one() -> Tuple[bytes, str, int, int]:
         page_img, total_pages, actual_idx = render_text_page(
@@ -732,6 +754,8 @@ async def api_preview_text(payload: TextPreviewPayload):
             margin_left_mm=18.0,
             margin_right_mm=18.0,
             show_footer=True,
+            paper_width_mm=pw_mm,
+            paper_height_mm=ph_mm,
         )
         img_bytes, media = encode_preview_pil(page_img)
         return img_bytes, media, total_pages, actual_idx
@@ -763,6 +787,10 @@ def api_print_text(payload: TextPrintPayload):
         dpi=int(cfg.get("default_dpi", 300)),
         source="web_note",
         output_file=(payload.output_file or "").strip() or None,
+        paper_size=payload.paper_size,
+        media_type=payload.media_type,
+        resolution=payload.resolution,
+        duplex=payload.duplex,
     )
     return {"ok": True, "job": job}
 

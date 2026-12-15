@@ -9,7 +9,7 @@
   <title>ForinPrint - 跨平台远程打印</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/static/styles.css?v=38" />
+  <link rel="stylesheet" href="/static/styles.css?v=39" />
 </head>
 <body>
   <!-- 登录验证遮罩（仅远端开启 PIN 密码时显示，本机始终免密） -->
@@ -142,6 +142,33 @@
               </div>
 
               <div class="form-row-2">
+                <div class="form-group picker-root" data-picker="file-paper">
+                  <label>纸张大小</label>
+                  <button id="btn-file-paper" type="button" class="picker-trigger">
+                    <span id="lbl-file-paper" class="picker-trigger-text">A4 (210×297mm)</span>
+                    <span class="picker-arrow"></span>
+                  </button>
+                  <div id="pop-file-paper" class="picker-popover hidden">
+                    <div class="picker-search-wrap">
+                      <input id="search-file-paper" type="text" class="picker-search" placeholder="搜索纸张，如 A5 / 6寸 / 信封..." />
+                    </div>
+                    <div id="list-file-paper" class="picker-list"></div>
+                  </div>
+                </div>
+
+                <div class="form-group picker-root" data-picker="file-media">
+                  <label>纸张类型</label>
+                  <button id="btn-file-media" type="button" class="picker-trigger">
+                    <span id="lbl-file-media" class="picker-trigger-text">普通纸</span>
+                    <span class="picker-arrow"></span>
+                  </button>
+                  <div id="pop-file-media" class="picker-popover hidden">
+                    <div id="list-file-media" class="picker-list"></div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="form-row-2">
                 <div class="form-group">
                   <label for="file-copies">打印份数</label>
                   <div class="stepper">
@@ -208,21 +235,30 @@
                 </div>
               </div>
 
-              <div class="form-row-2">
+              <div id="file-advanced-row" class="form-row-2 single-col">
                 <div class="form-group">
-                  <label for="file-dpi">渲染清晰度</label>
-                  <select id="file-dpi">
-                    <option value="150">150 DPI（快速草稿）</option>
-                    <option value="300" selected>300 DPI（标准高清）</option>
-                    <option value="600">600 DPI（精细图纸）</option>
+                  <label for="file-resolution">打印精度</label>
+                  <select id="file-resolution">
+                    <option value="300x300">300×300 DPI（快速）</option>
+                    <option value="600x600" selected>600×600 DPI（标准高清 · 默认）</option>
                   </select>
                 </div>
 
-                <div class="form-group checkbox-align">
-                  <label class="switch-label">
-                    <input id="file-grayscale" type="checkbox" checked />
-                    <span>黑白优化（激光机推荐）</span>
-                  </label>
+                <div id="file-color-group" class="form-group hidden">
+                  <label for="file-color-mode">色彩模式</label>
+                  <select id="file-color-mode">
+                    <option value="color" selected>彩色打印（推荐）</option>
+                    <option value="gray">黑白打印（省墨）</option>
+                  </select>
+                </div>
+
+                <div id="file-duplex-group" class="form-group span-full hidden">
+                  <label for="file-duplex">双面打印</label>
+                  <select id="file-duplex">
+                    <option value="one-sided" selected>单面打印</option>
+                    <option value="two-sided-long-edge">自动双面（长边翻页 · 常规）</option>
+                    <option value="two-sided-short-edge">自动双面（短边翻页 · 顶部翻）</option>
+                  </select>
                 </div>
               </div>
 
@@ -259,7 +295,34 @@
 
               <div class="form-group">
                 <label for="note-text">正文内容</label>
-                <textarea id="note-text" rows="10" placeholder="在此输入或粘贴需要打印的文字内容..."></textarea>
+                <textarea id="note-text" rows="9" placeholder="在此输入或粘贴需要打印的文字内容..."></textarea>
+              </div>
+
+              <div class="form-row-2">
+                <div class="form-group picker-root" data-picker="note-paper">
+                  <label>纸张大小</label>
+                  <button id="btn-note-paper" type="button" class="picker-trigger">
+                    <span id="lbl-note-paper" class="picker-trigger-text">A4 (210×297mm)</span>
+                    <span class="picker-arrow"></span>
+                  </button>
+                  <div id="pop-note-paper" class="picker-popover hidden">
+                    <div class="picker-search-wrap">
+                      <input id="search-note-paper" type="text" class="picker-search" placeholder="搜索纸张..." />
+                    </div>
+                    <div id="list-note-paper" class="picker-list"></div>
+                  </div>
+                </div>
+
+                <div class="form-group picker-root" data-picker="note-media">
+                  <label>纸张类型</label>
+                  <button id="btn-note-media" type="button" class="picker-trigger">
+                    <span id="lbl-note-media" class="picker-trigger-text">普通纸</span>
+                    <span class="picker-arrow"></span>
+                  </button>
+                  <div id="pop-note-media" class="picker-popover hidden">
+                    <div id="list-note-media" class="picker-list"></div>
+                  </div>
+                </div>
               </div>
 
               <div class="form-row-2">
@@ -279,6 +342,24 @@
                 </div>
               </div>
 
+              <div id="note-extra-row" class="form-row-2 single-col">
+                <div class="form-group">
+                  <label for="note-resolution">打印精度</label>
+                  <select id="note-resolution">
+                    <option value="300x300">300×300 DPI（快速）</option>
+                    <option value="600x600" selected>600×600 DPI（标准高清 · 默认）</option>
+                  </select>
+                </div>
+                <div id="note-duplex-group" class="form-group hidden">
+                  <label for="note-duplex">双面打印</label>
+                  <select id="note-duplex">
+                    <option value="one-sided" selected>单面打印</option>
+                    <option value="two-sided-long-edge">自动双面（长边翻页 · 常规）</option>
+                    <option value="two-sided-short-edge">自动双面（短边翻页 · 顶部翻）</option>
+                  </select>
+                </div>
+              </div>
+
               <button id="btn-submit-note" type="submit" class="btn btn-primary btn-lg btn-block">
                 立即打印
               </button>
@@ -294,8 +375,8 @@
 
             <div class="preview-box">
               <div class="a4-stage note-a4-stage">
-                <div class="a4-sheet note-a4-sheet">
-                  <img id="note-preview-img" alt="便签 A4 预览" class="note-preview-img hidden" />
+                <div id="note-a4-sheet" class="a4-sheet note-a4-sheet">
+                  <img id="note-preview-img" alt="便签打印预览" class="note-preview-img hidden" />
                   <div id="note-preview-placeholder" class="preview-placeholder">
                     输入标题或正文即可预览
                   </div>
@@ -464,6 +545,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=38"></script>
+  <script src="/static/app.js?v=39"></script>
 </body>
 </html>

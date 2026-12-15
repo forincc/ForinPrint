@@ -30,6 +30,7 @@ try:
     import pythoncom
     import win32com.client
     import win32con
+    import win32gui
     import win32print
     import win32ui
     from PIL import ImageWin
@@ -37,6 +38,7 @@ try:
     HAS_WIN32 = True
 except ImportError:
     ImageWin = None  # type: ignore
+    win32gui = None  # type: ignore
     HAS_WIN32 = False
 
 
@@ -137,6 +139,700 @@ _PRINTER_CACHE_DATA: List[Dict[str, Any]] = []
 _PRINTER_CACHE_TS: float = 0.0
 _PRINTER_CACHE_TTL: float = 6.0
 _PRINTER_REFRESHING: bool = False
+
+_PRINTER_CAPS_LOCK = threading.Lock()
+_PRINTER_CAPS_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+# ==================== 打印机硬件能力自动探测与标准化 ====================
+
+_KNOWN_PAPER_META: Dict[str, Tuple[str, str, str, float, float]] = {
+    # key(lower): (short, chinese_name, group, default_w_mm, default_h_mm)
+    "a4": ("A4", "A4", "常用纸张", 210.0, 297.0),
+    "iso_a4": ("A4", "A4", "常用纸张", 210.0, 297.0),
+    "a5": ("A5", "A5", "常用纸张", 148.0, 210.0),
+    "iso_a5": ("A5", "A5", "常用纸张", 148.0, 210.0),
+    "a6": ("A6", "A6", "常用纸张", 105.0, 148.0),
+    "iso_a6": ("A6", "A6", "常用纸张", 105.0, 148.0),
+    "a3": ("A3", "A3", "常用纸张", 297.0, 420.0),
+    "b5": ("B5", "B5", "常用纸张", 176.0, 250.0),
+    "jis_b5": ("B5", "B5 (JIS)", "常用纸张", 182.0, 257.0),
+    "isob5": ("B5", "B5 (ISO)", "常用纸张", 176.0, 250.0),
+    "b6": ("B6", "B6", "常用纸张", 125.0, 176.0),
+    "16k": ("16K", "16K", "常用纸张", 195.0, 270.0),
+    "roc16k": ("16K", "16K", "常用纸张", 197.0, 273.0),
+    "prc16k": ("16K", "16K", "常用纸张", 184.0, 260.0),
+    "8k": ("8K", "8K", "常用纸张", 270.0, 390.0),
+    "4x6": ("6寸照片", "6寸照片 (4×6)", "照片纸与卡片", 101.6, 152.4),
+    "w288h432": ("6寸照片", "6寸照片 (4×6)", "照片纸与卡片", 101.6, 152.4),
+    "photo4x6": ("6寸照片", "6寸照片 (4×6)", "照片纸与卡片", 101.6, 152.4),
+    "na_index-4x6": ("6寸照片", "6寸照片 (4×6)", "照片纸与卡片", 101.6, 152.4),
+    "3.5x5": ("5寸照片", "5寸照片 (3.5×5)", "照片纸与卡片", 88.9, 127.0),
+    "w252h360": ("5寸照片", "5寸照片 (3.5×5)", "照片纸与卡片", 88.9, 127.0),
+    "l": ("5寸(L)", "5寸 L (89×127)", "照片纸与卡片", 89.0, 127.0),
+    "5x7": ("7寸照片", "7寸照片 (5×7)", "照片纸与卡片", 127.0, 177.8),
+    "w360h504": ("7寸照片", "7寸照片 (5×7)", "照片纸与卡片", 127.0, 177.8),
+    "2l": ("7寸(2L)", "2L 照片", "照片纸与卡片", 127.0, 178.0),
+    "6x8": ("8寸照片", "8寸照片 (6×8)", "照片纸与卡片", 152.4, 203.2),
+    "w432h576": ("8寸照片", "8寸照片 (6×8)", "照片纸与卡片", 152.4, 203.2),
+    "8x10": ("10寸照片", "10寸照片 (8×10)", "照片纸与卡片", 203.2, 254.0),
+    "w576h720": ("10寸照片", "10寸照片 (8×10)", "照片纸与卡片", 203.2, 254.0),
+    "postcard": ("明信片", "明信片", "照片纸与卡片", 100.0, 148.0),
+    "hagaki": ("明信片", "明信片 (Hagaki)", "照片纸与卡片", 100.0, 148.0),
+    "jpn_hagaki": ("明信片", "明信片", "照片纸与卡片", 100.0, 148.0),
+    "doublepostcard": ("双明信片", "双面明信片", "照片纸与卡片", 148.0, 200.0),
+    "cd5inch": ("光盘面", "CD/DVD 光盘面", "照片纸与卡片", 120.0, 120.0),
+    "cd3inch": ("小光盘面", "8cm 小光盘面", "照片纸与卡片", 80.0, 80.0),
+    "letter": ("Letter", "Letter", "美标办公纸", 215.9, 279.4),
+    "na_letter": ("Letter", "Letter", "美标办公纸", 215.9, 279.4),
+    "legal": ("Legal", "Legal", "美标办公纸", 215.9, 355.6),
+    "na_legal": ("Legal", "Legal", "美标办公纸", 215.9, 355.6),
+    "executive": ("Executive", "Executive", "美标办公纸", 184.2, 266.7),
+    "folio": ("Folio", "Folio", "美标办公纸", 215.9, 330.2),
+    "fanfoldgermanlegal": ("Folio", "Folio / 8.5×13", "美标办公纸", 215.9, 330.2),
+    "statement": ("Statement", "Statement", "美标办公纸", 139.7, 215.9),
+    "envdl": ("DL信封", "DL 信封", "信封", 110.0, 220.0),
+    "dl": ("DL信封", "DL 信封", "信封", 110.0, 220.0),
+    "envc5": ("C5信封", "C5 信封", "信封", 162.0, 229.0),
+    "c5": ("C5信封", "C5 信封", "信封", 162.0, 229.0),
+    "envc6": ("C6信封", "C6 信封", "信封", 114.0, 162.0),
+    "c6": ("C6信封", "C6 信封", "信封", 114.0, 162.0),
+    "envb5": ("B5信封", "B5 信封", "信封", 176.0, 250.0),
+    "envmonarch": ("Monarch信封", "Monarch 信封", "信封", 98.4, 190.5),
+    "monarch": ("Monarch信封", "Monarch 信封", "信封", 98.4, 190.5),
+    "env10": ("#10信封", "#10 信封", "信封", 104.8, 241.3),
+    "comm10": ("#10信封", "#10 信封", "信封", 104.8, 241.3),
+    "com10": ("#10信封", "#10 信封", "信封", 104.8, 241.3),
+}
+
+_PAPER_GROUP_ORDER = {
+    "常用纸张": 0,
+    "照片纸与卡片": 1,
+    "美标办公纸": 2,
+    "信封": 3,
+    "其他规格": 4,
+}
+
+_COMMON_PAPER_RANK = {
+    "a4": 0,
+    "a5": 1,
+    "a6": 2,
+    "b5": 3,
+    "16k": 4,
+    "a3": 5,
+    "b6": 6,
+    "6寸照片": 10,
+    "5寸照片": 11,
+    "7寸照片": 12,
+    "8寸照片": 13,
+    "10寸照片": 14,
+    "明信片": 15,
+    "letter": 20,
+    "legal": 21,
+    "executive": 22,
+}
+
+_MEDIA_GROUP_ORDER = {
+    "常规纸张": 0,
+    "照片纸与相纸": 1,
+    "特殊介质": 2,
+}
+
+
+def _normalize_paper_item(
+    raw_id: str,
+    raw_label: str = "",
+    width_mm: Optional[float] = None,
+    height_mm: Optional[float] = None,
+    win_paper_id: Optional[int] = None,
+    cups_value: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """将 CUPS PPD 或 Win32 返回的纸张条目标准化为统一中文分组结构"""
+    rid = (raw_id or "").strip()
+    if not rid:
+        return None
+    low = rid.lower().replace(" ", "")
+    if low.startswith("custom") or "custom" in low:
+        return None
+
+    # 匹配已知标准纸张（先精确，再去掉 .borderless / _210x297mm 等后缀）
+    clean_key = re.sub(r"\.(borderless|fullbleed|fb|transverse)$", "", low)
+    clean_key = re.sub(r"_\d+(\.\d+)?x\d+(\.\d+)?(mm|in)$", "", clean_key)
+    meta = _KNOWN_PAPER_META.get(clean_key) or _KNOWN_PAPER_META.get(low)
+
+    # 兼容 Win32 本地化英文/中文纸张名识别
+    lbl_low = (raw_label or "").lower()
+    if meta is None:
+        if re.search(r"\ba4\b", lbl_low) and "small" not in lbl_low and "extra" not in lbl_low:
+            meta = _KNOWN_PAPER_META["a4"]
+        elif re.search(r"\ba5\b", lbl_low):
+            meta = _KNOWN_PAPER_META["a5"]
+        elif re.search(r"\ba6\b", lbl_low):
+            meta = _KNOWN_PAPER_META["a6"]
+        elif re.search(r"\ba3\b", lbl_low):
+            meta = _KNOWN_PAPER_META["a3"]
+        elif "16k" in lbl_low:
+            meta = _KNOWN_PAPER_META["16k"]
+        elif re.search(r"\bb5\b", lbl_low) and "env" not in lbl_low and "信封" not in lbl_low:
+            meta = _KNOWN_PAPER_META["b5"]
+        elif "4x6" in lbl_low.replace(" ", "") or "10x15" in lbl_low.replace(" ", "") or "6寸" in lbl_low:
+            meta = _KNOWN_PAPER_META["4x6"]
+        elif "3.5x5" in lbl_low.replace(" ", "") or "5寸" in lbl_low:
+            meta = _KNOWN_PAPER_META["3.5x5"]
+        elif "5x7" in lbl_low.replace(" ", "") or "7寸" in lbl_low:
+            meta = _KNOWN_PAPER_META["5x7"]
+        elif "hagaki" in lbl_low or "postcard" in lbl_low or "明信片" in lbl_low:
+            meta = _KNOWN_PAPER_META["postcard"]
+        elif "letter" in lbl_low and "half" not in lbl_low:
+            meta = _KNOWN_PAPER_META["letter"]
+        elif "legal" in lbl_low:
+            meta = _KNOWN_PAPER_META["legal"]
+        elif "executive" in lbl_low:
+            meta = _KNOWN_PAPER_META["executive"]
+        elif "env" in low or "envelope" in lbl_low or "信封" in lbl_low:
+            if "dl" in lbl_low or "dl" in low:
+                meta = _KNOWN_PAPER_META["envdl"]
+            elif "c5" in lbl_low or "c5" in low:
+                meta = _KNOWN_PAPER_META["envc5"]
+            elif "c6" in lbl_low or "c6" in low:
+                meta = _KNOWN_PAPER_META["envc6"]
+            elif "monarch" in lbl_low or "monarch" in low:
+                meta = _KNOWN_PAPER_META["envmonarch"]
+            elif "10" in lbl_low or "10" in low:
+                meta = _KNOWN_PAPER_META["env10"]
+
+    w = float(width_mm) if (width_mm and width_mm > 20) else (meta[3] if meta else 210.0)
+    h = float(height_mm) if (height_mm and height_mm > 20) else (meta[4] if meta else 297.0)
+
+    if meta:
+        short, cn_name, group = meta[0], meta[1], meta[2]
+        if "borderless" in low or "fullbleed" in low:
+            short = f"{short}(无边)"
+            cn_name = f"{cn_name} 无边距"
+    else:
+        disp = (raw_label or rid).strip()
+        if "env" in low or "envelope" in lbl_low or "信封" in lbl_low:
+            group = "信封"
+        elif any(k in lbl_low or k in low for k in ("photo", "card", "cd", "dvd", "hagaki", "l_", "2l")):
+            group = "照片纸与卡片"
+        elif any(k in lbl_low or k in low for k in ("letter", "legal", "folio", "ledger", "tabloid", "statement", "exec")):
+            group = "美标办公纸"
+        else:
+            group = "其他规格"
+        short = disp[:14]
+        cn_name = disp
+
+    w_round = int(round(w))
+    h_round = int(round(h))
+    dim_tag = f"({w_round}×{h_round}mm)"
+    label = cn_name if "mm" in cn_name.lower() else f"{cn_name} {dim_tag}"
+
+    return {
+        "id": rid,
+        "short": short,
+        "label": label,
+        "group": group,
+        "width_mm": round(w, 1),
+        "height_mm": round(h, 1),
+        "win_paper_id": win_paper_id,
+        "cups_value": cups_value if cups_value is not None else rid,
+    }
+
+
+def _normalize_media_item(
+    raw_id: str,
+    raw_label: str = "",
+    win_media_id: Optional[int] = None,
+    cups_value: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """将纸张介质类型标准化为中文名称与分组"""
+    rid = (raw_id or "").strip()
+    if not rid:
+        return None
+    low = f"{rid} {raw_label}".lower()
+
+    if any(k in low for k in ("ultra", "超光")):
+        label, group, rank = "超光泽照片纸", "照片纸与相纸", 11
+    elif any(k in low for k in ("semi", "luster", "lustre", "半光", "绒面")):
+        label, group, rank = "高级半光泽照片纸", "照片纸与相纸", 12
+    elif any(k in low for k in ("premiumglossy", "glossyphoto", "glossy_hq", "高质量光泽", "优质光面")):
+        label, group, rank = "高质量光泽照片纸", "照片纸与相纸", 10
+    elif any(k in low for k in ("gloss", "photo", "光面", "照片", "相纸")):
+        label, group, rank = "光面照片纸", "照片纸与相纸", 13
+    elif any(k in low for k in ("matte", "粗面", "哑光", "亚光")):
+        label, group, rank = "哑光 / 粗面纸", "照片纸与相纸", 14
+    elif any(k in low for k in ("plain", "standard", "auto", "stationery", "普通")):
+        label, group, rank = "普通纸", "常规纸张", 0
+    elif any(k in low for k in ("light", "thin", "轻磅", "薄纸")):
+        label, group, rank = "轻磅纸 / 薄纸", "常规纸张", 1
+    elif any(k in low for k in ("heavy", "thick", "bond", "重磅", "厚纸")):
+        label, group, rank = "重磅纸 / 厚纸", "常规纸张", 2
+    elif any(k in low for k in ("recycl", "再生")):
+        label, group, rank = "再生纸", "常规纸张", 3
+    elif any(k in low for k in ("color", "preprint", "letterhead", "彩纸", "预印")):
+        label, group, rank = "彩纸 / 预印纸", "常规纸张", 4
+    elif any(k in low for k in ("label", "sticker", "标签", "不干胶")):
+        label, group, rank = "标签纸 / 不干胶", "特殊介质", 20
+    elif any(k in low for k in ("env", "信封")):
+        label, group, rank = "信封", "特殊介质", 21
+    elif any(k in low for k in ("card", "rough", "vellum", "卡片")):
+        label, group, rank = "卡片纸", "特殊介质", 22
+    elif any(k in low for k in ("transparen", "film", "胶片", "投影片")):
+        label, group, rank = "透明胶片", "特殊介质", 23
+    elif any(k in low for k in ("cd", "dvd", "disc", "光盘")):
+        label, group, rank = "可打印 CD/DVD 盘面", "特殊介质", 24
+    else:
+        label = (raw_label or rid).strip()
+        group, rank = "特殊介质", 30
+
+    return {
+        "id": rid,
+        "label": label,
+        "group": group,
+        "rank": rank,
+        "win_media_id": win_media_id,
+        "cups_value": cups_value if cups_value is not None else rid,
+    }
+
+
+def _parse_resolution_xy(raw_id: str, raw_label: str = "") -> Optional[Tuple[int, int]]:
+    for text in (raw_id or "", raw_label or ""):
+        m = re.search(r"(\d{2,4})\s*[xX×]\s*(\d{2,4})", text)
+        if m:
+            return int(m.group(1)), int(m.group(2))
+        m2 = re.search(r"(\d{2,4})\s*dpi", text, flags=re.IGNORECASE)
+        if m2:
+            v = int(m2.group(1))
+            return v, v
+    return None
+
+
+def _build_resolution_label(dx: int, dy: int, is_color: bool, is_default: bool, is_max: bool) -> str:
+    base = f"{dx}×{dy} DPI"
+    tags: List[str] = []
+    if is_color:
+        if dx <= 360:
+            tags.append("草稿极速")
+        elif dx <= 720 and dy <= 360:
+            tags.append("普通文档")
+        elif dx <= 720:
+            tags.append("高清图文")
+        elif dx <= 1440:
+            tags.append("照片高质量")
+        elif dx <= 2880:
+            tags.append("照片超精细")
+        else:
+            tags.append("照片极致")
+    else:
+        if dx <= 300:
+            tags.append("省碳快速")
+        elif dx <= 600:
+            tags.append("标准高清")
+        else:
+            tags.append("精细增强")
+    if is_default:
+        tags.append("默认")
+    elif is_max and dx >= 1200:
+        tags.append("最高")
+    return f"{base}（{' · '.join(tags)}）" if tags else base
+
+
+def _finalize_capabilities(
+    supports_color: bool,
+    supports_duplex: bool,
+    raw_papers: List[Dict[str, Any]],
+    raw_medias: List[Dict[str, Any]],
+    raw_resolutions: List[Dict[str, Any]],
+    ppd_default_res: str = "",
+) -> Dict[str, Any]:
+    """统一去重、排序、挑选默认 A4 / 普通纸 / 标准精度"""
+    # 1. 纸张大小去重（同类重复的保留短名更清晰或首位）并按分组+常用度排序
+    seen_paper_keys: set = set()
+    papers: List[Dict[str, Any]] = []
+    for item in raw_papers:
+        if not item:
+            continue
+        dedup_k = (item["short"].lower(), int(round(item["width_mm"])), int(round(item["height_mm"])))
+        if dedup_k in seen_paper_keys:
+            continue
+        seen_paper_keys.add(dedup_k)
+        papers.append(item)
+
+    if not papers:
+        fallback_a4 = _normalize_paper_item("A4", "A4", 210.0, 297.0, win_paper_id=9, cups_value="A4")
+        fallback_a5 = _normalize_paper_item("A5", "A5", 148.0, 210.0, win_paper_id=11, cups_value="A5")
+        fallback_b5 = _normalize_paper_item("B5", "B5", 176.0, 250.0, win_paper_id=13, cups_value="B5")
+        papers = [x for x in (fallback_a4, fallback_a5, fallback_b5) if x]
+
+    papers.sort(
+        key=lambda x: (
+            _PAPER_GROUP_ORDER.get(x["group"], 9),
+            _COMMON_PAPER_RANK.get(x["short"].lower(), 99),
+            x["label"].lower(),
+        )
+    )
+
+    default_paper = next((p["id"] for p in papers if p["short"].lower() == "a4"), papers[0]["id"])
+
+    # 2. 纸张类型去重并按常用度排序，默认选中普通纸
+    seen_media_labels: set = set()
+    medias: List[Dict[str, Any]] = []
+    for m in sorted(raw_medias, key=lambda x: (_MEDIA_GROUP_ORDER.get(x["group"], 9), x.get("rank", 50), x["label"])):
+        if m["label"] in seen_media_labels:
+            continue
+        seen_media_labels.add(m["label"])
+        medias.append({k: v for k, v in m.items() if k != "rank"})
+
+    if not medias:
+        medias = [{"id": "Plain", "label": "普通纸", "group": "常规纸张", "win_media_id": 1, "cups_value": "Plain"}]
+
+    default_media = next((m["id"] for m in medias if m["label"] == "普通纸"), medias[0]["id"])
+
+    # 3. 分辨率去重排序，自动选择日常最均衡的默认档
+    seen_res_xy: set = set()
+    resolutions: List[Dict[str, Any]] = []
+    for r in sorted(raw_resolutions, key=lambda x: (x["dpi_x"] * x["dpi_y"], x["dpi_x"], x["dpi_y"])):
+        xy = (r["dpi_x"], r["dpi_y"])
+        if xy in seen_res_xy:
+            continue
+        seen_res_xy.add(xy)
+        resolutions.append(r)
+
+    if not resolutions:
+        resolutions = [
+            {"id": "150x150", "dpi_x": 150, "dpi_y": 150, "cups_value": "150x150dpi"},
+            {"id": "300x300", "dpi_x": 300, "dpi_y": 300, "cups_value": "300x300dpi"},
+            {"id": "600x600", "dpi_x": 600, "dpi_y": 600, "cups_value": "600x600dpi"},
+        ]
+
+    # 选择默认精度：激光机优先 600×600（或 PPD 默认），喷墨彩色机优先 720×360 / 600×600 / 300×300
+    default_res_id = ""
+    if supports_color:
+        for pref in ((720, 360), (600, 600), (720, 720), (300, 300)):
+            hit = next((r["id"] for r in resolutions if (r["dpi_x"], r["dpi_y"]) == pref), "")
+            if hit:
+                default_res_id = hit
+                break
+    else:
+        for pref in ((600, 600), (300, 300)):
+            hit = next((r["id"] for r in resolutions if (r["dpi_x"], r["dpi_y"]) == pref), "")
+            if hit:
+                default_res_id = hit
+                break
+    if not default_res_id and ppd_default_res:
+        hit = next((r["id"] for r in resolutions if r.get("cups_value") == ppd_default_res), "")
+        if hit:
+            default_res_id = hit
+    if not default_res_id:
+        default_res_id = resolutions[min(1, len(resolutions) - 1)]["id"]
+
+    max_area = max(r["dpi_x"] * r["dpi_y"] for r in resolutions)
+    for r in resolutions:
+        is_def = r["id"] == default_res_id
+        is_max = (r["dpi_x"] * r["dpi_y"]) == max_area and len(resolutions) > 1
+        r["is_default"] = is_def
+        r["label"] = _build_resolution_label(r["dpi_x"], r["dpi_y"], supports_color, is_def, is_max)
+
+    duplex_options = (
+        [
+            {"id": "one-sided", "label": "单面打印"},
+            {"id": "two-sided-long-edge", "label": "自动双面（长边翻页 · 常规）"},
+            {"id": "two-sided-short-edge", "label": "自动双面（短边翻页 · 顶部翻）"},
+        ]
+        if supports_duplex
+        else [{"id": "one-sided", "label": "单面打印"}]
+    )
+
+    return {
+        "supports_color": bool(supports_color),
+        "default_color": "color" if supports_color else "gray",
+        "supports_duplex": bool(supports_duplex),
+        "duplex_options": duplex_options,
+        "paper_sizes": papers,
+        "default_paper_size": default_paper,
+        "media_types": medias,
+        "default_media_type": default_media,
+        "resolutions": resolutions,
+        "default_resolution": default_res_id,
+    }
+
+
+def _parse_ppd_capabilities(ppd_text: str) -> Dict[str, Any]:
+    """解析 CUPS PPD 文件文本，提取真实色彩、双面、全部纸张尺寸、介质类型与硬件精度"""
+    # 1. 色彩能力
+    m_color = re.search(r"^\*ColorDevice:\s*(True|False)", ppd_text, flags=re.MULTILINE | re.IGNORECASE)
+    supports_color = bool(m_color and m_color.group(1).lower() == "true")
+
+    # 2. 纸张尺寸映射表 (*PaperDimension Key: "w_pt h_pt")
+    dim_map: Dict[str, Tuple[float, float]] = {}
+    for m in re.finditer(r'^\*PaperDimension\s+([^\s/:]+)[^:]*:\s*"\s*([0-9.]+)\s+([0-9.]+)\s*"', ppd_text, flags=re.MULTILINE):
+        key = m.group(1).strip()
+        w_mm = float(m.group(2)) * 25.4 / 72.0
+        h_mm = float(m.group(3)) * 25.4 / 72.0
+        dim_map[key] = (w_mm, h_mm)
+
+    def _extract_ui_block(names: Tuple[str, ...]) -> Tuple[List[Tuple[str, str]], str]:
+        items: List[Tuple[str, str]] = []
+        default_val = ""
+        for ui_name in names:
+            m_def = re.search(rf"^\*Default{re.escape(ui_name)}:\s*(\S+)", ppd_text, flags=re.MULTILINE)
+            if m_def and not default_val:
+                default_val = m_def.group(1).strip()
+            block_pat = re.compile(
+                rf"^\*OpenUI\s+\*{re.escape(ui_name)}(?:/[^:\r\n]*)?:.*?^\*CloseUI:\s+\*{re.escape(ui_name)}",
+                flags=re.MULTILINE | re.DOTALL,
+            )
+            mb = block_pat.search(ppd_text)
+            if not mb:
+                continue
+            block = mb.group(0)
+            entry_pat = re.compile(rf"^\*{re.escape(ui_name)}\s+([^\s/:]+)(?:/([^:\r\n]*))?:", flags=re.MULTILINE)
+            for em in entry_pat.finditer(block):
+                k = em.group(1).strip()
+                lbl = (em.group(2) or "").strip()
+                items.append((k, lbl))
+            if items:
+                break
+        return items, default_val
+
+    # 3. 纸张大小
+    raw_papers: List[Dict[str, Any]] = []
+    page_entries, _ = _extract_ui_block(("PageSize",))
+    for k, lbl in page_entries:
+        dims = dim_map.get(k)
+        item = _normalize_paper_item(
+            k,
+            lbl,
+            width_mm=dims[0] if dims else None,
+            height_mm=dims[1] if dims else None,
+            cups_value=k,
+        )
+        if item:
+            raw_papers.append(item)
+
+    # 4. 介质类型
+    raw_medias: List[Dict[str, Any]] = []
+    media_entries, _ = _extract_ui_block(("MediaType", "StpMediaType", "Media"))
+    for k, lbl in media_entries:
+        item = _normalize_media_item(k, lbl, cups_value=k)
+        if item:
+            raw_medias.append(item)
+
+    # 5. 打印精度
+    raw_res: List[Dict[str, Any]] = []
+    res_entries, def_res = _extract_ui_block(("Resolution", "StpResolution", "PrintQuality"))
+    for k, lbl in res_entries:
+        xy = _parse_resolution_xy(k, lbl)
+        if xy:
+            dx, dy = xy
+            raw_res.append(
+                {
+                    "id": f"{dx}x{dy}",
+                    "dpi_x": dx,
+                    "dpi_y": dy,
+                    "cups_value": k,
+                }
+            )
+
+    # 6. 自动双面
+    duplex_entries, _ = _extract_ui_block(("Duplex",))
+    duplex_keys = {k.lower() for k, _ in duplex_entries}
+    supports_duplex = any("duplex" in k and k not in ("none", "false", "off") for k in duplex_keys)
+
+    return _finalize_capabilities(
+        supports_color=supports_color,
+        supports_duplex=supports_duplex,
+        raw_papers=raw_papers,
+        raw_medias=raw_medias,
+        raw_resolutions=raw_res,
+        ppd_default_res=def_res,
+    )
+
+
+def _probe_cups_capabilities(printer_name: str) -> Dict[str, Any]:
+    ppd_path = Path("/etc/cups/ppd") / f"{printer_name}.ppd"
+    if ppd_path.is_file():
+        try:
+            text = ppd_path.read_text(encoding="utf-8", errors="ignore")
+            if text:
+                return _parse_ppd_capabilities(text)
+        except OSError:
+            pass
+
+    # 回退：调用 lpoptions -l 解析常见项
+    lpoptions_bin = shutil.which("lpoptions")
+    if lpoptions_bin:
+        try:
+            env = {**os.environ, "LC_ALL": "C", "LANG": "C"}
+            proc = subprocess.run(
+                [lpoptions_bin, *_cups_socket_args(), "-p", printer_name, "-l"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                env=env,
+            )
+            out = proc.stdout or ""
+            raw_papers: List[Dict[str, Any]] = []
+            raw_medias: List[Dict[str, Any]] = []
+            raw_res: List[Dict[str, Any]] = []
+            supports_color = False
+            supports_duplex = False
+            def_res = ""
+            for line in out.splitlines():
+                if ":" not in line:
+                    continue
+                head, vals_str = line.split(":", 1)
+                opt_name = head.split("/", 1)[0].strip().lower()
+                tokens = [t.strip() for t in vals_str.strip().split() if t.strip()]
+                if opt_name == "pagesize":
+                    for t in tokens:
+                        k = t.lstrip("*")
+                        item = _normalize_paper_item(k, k, cups_value=k)
+                        if item:
+                            raw_papers.append(item)
+                elif opt_name in ("mediatype", "stpmediatype"):
+                    for t in tokens:
+                        k = t.lstrip("*")
+                        item = _normalize_media_item(k, k, cups_value=k)
+                        if item:
+                            raw_medias.append(item)
+                elif opt_name in ("resolution", "stpresolution"):
+                    for t in tokens:
+                        is_d = t.startswith("*")
+                        k = t.lstrip("*")
+                        if is_d:
+                            def_res = k
+                        xy = _parse_resolution_xy(k, k)
+                        if xy:
+                            raw_res.append({"id": f"{xy[0]}x{xy[1]}", "dpi_x": xy[0], "dpi_y": xy[1], "cups_value": k})
+                elif opt_name == "colormodel":
+                    low_vals = vals_str.lower()
+                    if any(c in low_vals for c in ("rgb", "cmyk", "color")):
+                        supports_color = True
+                elif opt_name == "duplex":
+                    low_vals = vals_str.lower()
+                    if "duplexnotumble" in low_vals or "duplextumble" in low_vals:
+                        supports_duplex = True
+            return _finalize_capabilities(supports_color, supports_duplex, raw_papers, raw_medias, raw_res, def_res)
+        except Exception:
+            pass
+
+    return _finalize_capabilities(False, False, [], [], [])
+
+
+def _probe_win32_capabilities(printer_name: str, port: str = "") -> Dict[str, Any]:
+    supports_color = False
+    supports_duplex = False
+    raw_papers: List[Dict[str, Any]] = []
+    raw_medias: List[Dict[str, Any]] = []
+    raw_res: List[Dict[str, Any]] = []
+
+    if HAS_WIN32:
+        try:
+            dc_color = getattr(win32con, "DC_COLORDEVICE", 32)
+            supports_color = bool(win32print.DeviceCapabilities(printer_name, port, dc_color))
+        except Exception:
+            supports_color = False
+
+        try:
+            dc_duplex = getattr(win32con, "DC_DUPLEX", 7)
+            supports_duplex = bool(win32print.DeviceCapabilities(printer_name, port, dc_duplex))
+        except Exception:
+            supports_duplex = False
+
+        try:
+            dc_papers = getattr(win32con, "DC_PAPERS", 2)
+            dc_names = getattr(win32con, "DC_PAPERNAMES", 16)
+            dc_sizes = getattr(win32con, "DC_PAPERSIZE", 3)
+            pids = win32print.DeviceCapabilities(printer_name, port, dc_papers) or []
+            pnames = win32print.DeviceCapabilities(printer_name, port, dc_names) or []
+            psizes = win32print.DeviceCapabilities(printer_name, port, dc_sizes) or []
+            for idx, pid in enumerate(pids):
+                name = str(pnames[idx]).strip() if idx < len(pnames) else f"Paper_{pid}"
+                sz = psizes[idx] if idx < len(psizes) else None
+                w_mm = h_mm = None
+                if isinstance(sz, dict):
+                    w_mm = float(sz.get("x", 0)) / 10.0
+                    h_mm = float(sz.get("y", 0)) / 10.0
+                elif isinstance(sz, (tuple, list)) and len(sz) >= 2:
+                    w_mm = float(sz[0]) / 10.0
+                    h_mm = float(sz[1]) / 10.0
+                item = _normalize_paper_item(name, name, width_mm=w_mm, height_mm=h_mm, win_paper_id=int(pid))
+                if item:
+                    raw_papers.append(item)
+        except Exception:
+            pass
+
+        try:
+            dc_mtypes = getattr(win32con, "DC_MEDIATYPES", 35)
+            dc_mnames = getattr(win32con, "DC_MEDIATYPENAMES", 34)
+            mids = win32print.DeviceCapabilities(printer_name, port, dc_mtypes) or []
+            mnames = win32print.DeviceCapabilities(printer_name, port, dc_mnames) or []
+            for idx, mid in enumerate(mids):
+                mname = str(mnames[idx]).strip() if idx < len(mnames) else str(mid)
+                item = _normalize_media_item(mname, mname, win_media_id=int(mid))
+                if item:
+                    raw_medias.append(item)
+        except Exception:
+            pass
+
+        try:
+            dc_res = getattr(win32con, "DC_ENUMRESOLUTIONS", 13)
+            res_list = win32print.DeviceCapabilities(printer_name, port, dc_res) or []
+            for entry in res_list:
+                if isinstance(entry, dict):
+                    dx, dy = int(entry.get("x", 0)), int(entry.get("y", 0))
+                elif isinstance(entry, (tuple, list)) and len(entry) >= 2:
+                    dx, dy = int(entry[0]), int(entry[1])
+                else:
+                    continue
+                if dx >= 72 and dy >= 72:
+                    raw_res.append({"id": f"{dx}x{dy}", "dpi_x": dx, "dpi_y": dy, "cups_value": f"{dx}x{dy}dpi"})
+        except Exception:
+            pass
+
+    return _finalize_capabilities(supports_color, supports_duplex, raw_papers, raw_medias, raw_res)
+
+
+def get_printer_capabilities(
+    printer_name: str,
+    port: str = "",
+    force_refresh: bool = False,
+) -> Dict[str, Any]:
+    """获取指定打印机的硬件能力表（内存缓存，零额外开销）"""
+    if not printer_name:
+        return _finalize_capabilities(False, False, [], [], [])
+    if not force_refresh:
+        with _PRINTER_CAPS_LOCK:
+            cached = _PRINTER_CAPS_CACHE.get(printer_name)
+            if cached is not None:
+                return cached
+
+    caps = _probe_win32_capabilities(printer_name, port) if HAS_WIN32 else _probe_cups_capabilities(printer_name)
+    with _PRINTER_CAPS_LOCK:
+        _PRINTER_CAPS_CACHE[printer_name] = caps
+    return caps
+
+
+def resolve_printer_paper_dims(
+    printer_name: str,
+    paper_size: str = "",
+) -> Tuple[float, float, Optional[Dict[str, Any]]]:
+    """按打印机能力解析纸张实际宽高（毫米），未匹配时回退 A4 (210×297mm)"""
+    caps = get_printer_capabilities(printer_name) if printer_name else None
+    if caps and paper_size:
+        low = paper_size.strip().lower()
+        for item in caps.get("paper_sizes", []):
+            if item["id"].lower() == low or item.get("cups_value", "").lower() == low or item["short"].lower() == low:
+                return float(item["width_mm"]), float(item["height_mm"]), item
+    if paper_size:
+        meta = _KNOWN_PAPER_META.get(paper_size.strip().lower())
+        if meta:
+            return float(meta[3]), float(meta[4]), None
+    return 210.0, 297.0, None
 
 _PREVIEW_CACHE_LOCK = threading.Lock()
 _PREVIEW_CACHE: "OrderedDict[Tuple[str, int, int], Tuple[bytes, str]]" = OrderedDict()
@@ -302,6 +998,7 @@ def _list_printers_cups() -> List[Dict[str, Any]]:
                 "jobs_count": jobs_per_printer.get(name, 0),
                 "is_default": name == default_printer,
                 "is_virtual": any(kw in name.lower() for kw in ("pdf", "cups-pdf", "fax")),
+                "capabilities": get_printer_capabilities(name),
             }
         )
 
@@ -331,11 +1028,12 @@ def _query_printers_fresh() -> List[Dict[str, Any]]:
         if attrs & 0x00000400:  # PRINTER_ATTRIBUTE_WORK_OFFLINE
             status_code |= 0x00000080
         status_text, is_ready, status_level, status_detail = decode_printer_status(status_code)
+        port_name = p.get("pPortName", "")
         result.append(
             {
                 "name": name,
                 "driver": p.get("pDriverName", ""),
-                "port": p.get("pPortName", ""),
+                "port": port_name,
                 "status_text": status_text,
                 "status_detail": status_detail,
                 "status_level": status_level,
@@ -346,6 +1044,7 @@ def _query_printers_fresh() -> List[Dict[str, Any]]:
                     kw in name.lower()
                     for kw in ["pdf", "xps", "onenote", "fax", "printershare"]
                 ),
+                "capabilities": get_printer_capabilities(name, port=port_name),
             }
         )
 
@@ -535,15 +1234,26 @@ def _paginate_text_layout(
     margin_left_mm: float = 15.0,
     margin_right_mm: float = 15.0,
     show_footer: bool = True,
+    paper_width_mm: float = 210.0,
+    paper_height_mm: float = 297.0,
 ) -> Dict[str, Any]:
-    """仅计算文本分页布局（不分配位图），用于毫秒级统计页数与按需单页渲染"""
-    width = int(round(210.0 / 25.4 * dpi))
-    height = int(round(297.0 / 25.4 * dpi))
+    """仅计算文本分页布局（不分配位图），支持任意纸张尺寸的毫秒级分页与按需单页渲染"""
+    pw_mm = max(50.0, min(450.0, float(paper_width_mm or 210.0)))
+    ph_mm = max(50.0, min(600.0, float(paper_height_mm or 297.0)))
+    # 小尺寸纸张（如 A6 / 6寸 / 信封）自动按比例收窄边距，避免留白过宽挤压正文
+    margin_scale = min(1.0, pw_mm / 180.0)
+    eff_ml = min(pw_mm * 0.2, max(4.0, float(margin_left_mm) * margin_scale)) if margin_left_mm > 0 else 0.0
+    eff_mr = min(pw_mm * 0.2, max(4.0, float(margin_right_mm) * margin_scale)) if margin_right_mm > 0 else 0.0
+    eff_mt = min(ph_mm * 0.18, max(4.0, float(margin_top_mm) * margin_scale)) if margin_top_mm > 0 else 0.0
+    eff_mb = min(ph_mm * 0.18, max(4.0, float(margin_bottom_mm) * margin_scale)) if margin_bottom_mm > 0 else 0.0
 
-    m_left = int(round(max(0.0, min(80.0, margin_left_mm)) / 25.4 * dpi))
-    m_right = int(round(max(0.0, min(80.0, margin_right_mm)) / 25.4 * dpi))
-    m_top = int(round(max(0.0, min(80.0, margin_top_mm)) / 25.4 * dpi))
-    m_bottom = int(round(max(0.0, min(80.0, margin_bottom_mm)) / 25.4 * dpi))
+    width = int(round(pw_mm / 25.4 * dpi))
+    height = int(round(ph_mm / 25.4 * dpi))
+
+    m_left = int(round(max(0.0, min(80.0, eff_ml)) / 25.4 * dpi))
+    m_right = int(round(max(0.0, min(80.0, eff_mr)) / 25.4 * dpi))
+    m_top = int(round(max(0.0, min(80.0, eff_mt)) / 25.4 * dpi))
+    m_bottom = int(round(max(0.0, min(80.0, eff_mb)) / 25.4 * dpi))
 
     content_width = max(int(width * 0.2), width - m_left - m_right)
     font_px = max(18, int(font_size_pt * dpi / 72))
@@ -659,6 +1369,8 @@ def render_text_page(
     margin_left_mm: float = 15.0,
     margin_right_mm: float = 15.0,
     show_footer: bool = True,
+    paper_width_mm: float = 210.0,
+    paper_height_mm: float = 297.0,
 ) -> Tuple[Image.Image, int, int]:
     """按需只渲染纯文本/便签的指定单页，返回 (Image, total_pages, actual_page_index)"""
     with _TEXT_RENDER_LOCK:
@@ -672,6 +1384,8 @@ def render_text_page(
             margin_left_mm=margin_left_mm,
             margin_right_mm=margin_right_mm,
             show_footer=show_footer,
+            paper_width_mm=paper_width_mm,
+            paper_height_mm=paper_height_mm,
         )
         total = len(layout["page_slices"])
         idx = max(0, min(int(page_index), total - 1))
@@ -688,8 +1402,10 @@ def render_text_to_images(
     margin_left_mm: float = 15.0,
     margin_right_mm: float = 15.0,
     show_footer: bool = True,
+    paper_width_mm: float = 210.0,
+    paper_height_mm: float = 297.0,
 ) -> List[Image.Image]:
-    """将纯文本/便签排版为标准 A4 高清图像列表"""
+    """将纯文本/便签排版为标准高清图像列表（支持任意纸张尺寸）"""
     with _TEXT_RENDER_LOCK:
         layout = _paginate_text_layout(
             text=text,
@@ -701,6 +1417,8 @@ def render_text_to_images(
             margin_left_mm=margin_left_mm,
             margin_right_mm=margin_right_mm,
             show_footer=show_footer,
+            paper_width_mm=paper_width_mm,
+            paper_height_mm=paper_height_mm,
         )
         return [_draw_text_page_from_layout(layout, i) for i in range(len(layout["page_slices"]))]
 
@@ -1680,6 +2398,94 @@ def _try_print_pdf_foo2zjs(
         return False
 
 
+def _can_use_foo2zjs_fast_path(
+    printer_name: str,
+    paper_size: str = "",
+    media_type: str = "",
+    resolution: str = "",
+    duplex: str = "one-sided",
+) -> bool:
+    """
+    判断当前作业是否可安全走 9 秒 foo2zjs 零 Ghostscript 直通：
+    - 默认 A4 + 普通纸 + 单面 + 非超高精度(如 600x600 / 300x300) → 走 foo2zjs 极速直通；
+    - 用户显式指定非 A4 纸张、特殊介质(厚纸/标签/信封)或 1200x600 精细模式 → 交由 CUPS PPD 精确下发驱动码。
+    """
+    if (duplex or "one-sided") != "one-sided":
+        return False
+    caps = get_printer_capabilities(printer_name)
+    if paper_size:
+        _, _, p_item = resolve_printer_paper_dims(printer_name, paper_size)
+        if p_item and p_item["short"].lower() != "a4":
+            return False
+        if not p_item and paper_size.strip().lower() not in ("a4", "iso_a4"):
+            return False
+    if media_type:
+        m_low = media_type.strip().lower()
+        def_m = (caps.get("default_media_type") or "plain").lower()
+        if m_low != def_m and m_low not in ("plain", "standard", "auto", "normal"):
+            return False
+    if resolution:
+        xy = _parse_resolution_xy(resolution)
+        if xy and max(xy[0], xy[1]) > 600:
+            return False
+    return True
+
+
+def _build_cups_option_args(
+    printer_name: str,
+    paper_size: str = "",
+    media_type: str = "",
+    resolution: str = "",
+    grayscale: bool = True,
+    duplex: str = "one-sided",
+) -> List[str]:
+    """根据打印机真实 PPD 能力映射并组装 CUPS lp -o 参数列表"""
+    caps = get_printer_capabilities(printer_name)
+    args: List[str] = []
+
+    # 1. 纸张大小（PageSize / media）
+    chosen_paper = "A4"
+    if paper_size:
+        _, _, p_item = resolve_printer_paper_dims(printer_name, paper_size)
+        if p_item and p_item.get("cups_value"):
+            chosen_paper = p_item["cups_value"]
+        else:
+            chosen_paper = paper_size.strip() or "A4"
+    args.extend(["-o", f"media={chosen_paper}", "-o", f"PageSize={chosen_paper}"])
+
+    # 2. 纸张类型（MediaType）
+    if media_type:
+        low = media_type.strip().lower()
+        hit_m = next(
+            (m for m in caps.get("media_types", []) if m["id"].lower() == low or m.get("cups_value", "").lower() == low or m["label"].lower() == low),
+            None,
+        )
+        cups_media = hit_m["cups_value"] if (hit_m and hit_m.get("cups_value")) else media_type.strip()
+        if cups_media:
+            args.extend(["-o", f"MediaType={cups_media}"])
+
+    # 3. 硬件打印精度（Resolution）
+    if resolution:
+        low = resolution.strip().lower()
+        hit_r = next(
+            (r for r in caps.get("resolutions", []) if r["id"].lower() == low or r.get("cups_value", "").lower() == low),
+            None,
+        )
+        cups_res = hit_r["cups_value"] if (hit_r and hit_r.get("cups_value")) else resolution.strip()
+        if cups_res:
+            args.extend(["-o", f"Resolution={cups_res}"])
+
+    # 4. 色彩模式（仅对彩色机在黑白/彩色间显式控制）
+    if caps.get("supports_color"):
+        args.extend(["-o", "ColorModel=Gray" if grayscale else "ColorModel=RGB"])
+
+    # 5. 自动双面（仅对双面机传 sides）
+    if caps.get("supports_duplex") and duplex in ("one-sided", "two-sided-long-edge", "two-sided-short-edge"):
+        args.extend(["-o", f"sides={duplex}"])
+
+    return args
+
+
 def print_pdf_direct_cups(
     printer_name: str,
     pdf_path: Path,
@@ -1687,11 +2493,16 @@ def print_pdf_direct_cups(
     page_range: str = "",
     orientation: str = "auto",
     job_title: str = "ForinPrint",
+    paper_size: str = "",
+    media_type: str = "",
+    resolution: str = "",
+    grayscale: bool = True,
+    duplex: str = "one-sided",
 ) -> Tuple[int, int]:
     """
     CUPS 原生 PDF 快车道：
-    - 若目标为 foo2zjs 机型（如 HP LaserJet 1020），优先用 pdftoppm -mono + foo2zjs 零 Ghostscript 直出；
-    - 其他机型直接将原始矢量 PDF 交由 CUPS 处理。
+    - 若目标为 foo2zjs 机型且处于默认 A4 普通纸 600DPI 单面，优先用 pdftoppm -mono + foo2zjs 零 Ghostscript 直出；
+    - 其余机型或特殊纸张/介质/超高精度/双面，直接透传原生 CUPS 驱动参数交由 CUPS 处理。
     返回: (实打页数, 文档总页数)
     """
     lp_bin = shutil.which("lp")
@@ -1702,8 +2513,9 @@ def print_pdf_direct_cups(
     total_pages = _get_pdf_total_pages(pdf_path)
     indices = parse_page_range(page_range, total_pages)
 
-    if _try_print_pdf_foo2zjs(printer_name, pdf_path, indices, copies, orientation, job_title):
-        return len(indices) * copies, total_pages
+    if _can_use_foo2zjs_fast_path(printer_name, paper_size, media_type, resolution, duplex):
+        if _try_print_pdf_foo2zjs(printer_name, pdf_path, indices, copies, orientation, job_title):
+            return len(indices) * copies, total_pages
 
     safe_title = re.sub(r"[\r\n]+", " ", (job_title or "ForinPrint")).strip()[:80] or "ForinPrint"
     cmd = [
@@ -1715,8 +2527,14 @@ def print_pdf_direct_cups(
         str(copies),
         "-t",
         safe_title,
-        "-o",
-        "media=A4",
+        *_build_cups_option_args(
+            printer_name=printer_name,
+            paper_size=paper_size,
+            media_type=media_type,
+            resolution=resolution,
+            grayscale=grayscale,
+            duplex=duplex,
+        ),
         "-o",
         "fit-to-page",
     ]
@@ -1770,8 +2588,12 @@ def print_images_cups(
     job_title: str = "ForinPrint",
     output_file: Optional[str] = None,
     dpi: int = 300,
+    paper_size: str = "",
+    media_type: str = "",
+    resolution: str = "",
+    duplex: str = "one-sided",
 ) -> int:
-    """Linux / macOS CUPS 打印引擎：按 A4 精确边距/方向/缩放/灰度合成紧凑 PDF 并通过 lp 提交 CUPS"""
+    """Linux / macOS CUPS 打印引擎：按目标纸张尺寸与精确边距/方向/缩放/色彩合成紧凑 PDF 并透传驱动参数给 CUPS"""
     if not images:
         raise ValueError("没有可打印的页面")
 
@@ -1788,15 +2610,20 @@ def print_images_cups(
             raise RuntimeError(f"找不到 CUPS 打印机 '{printer_name}'，请检查打印机连接或 CUPS 配置。")
 
     req_dpi = int(dpi or 300)
+    res_xy = _parse_resolution_xy(resolution) if resolution else None
+    if res_xy:
+        req_dpi = max(req_dpi, min(res_xy[0], res_xy[1]))
+
     if _IS_LOW_POWER_ARM:
-        # 玩客云等 32 位 ARM 上默认 200 DPI（清晰度高且渲染+CUPS处理快 3~4 倍）；用户显式选 600 DPI 时升至 300 DPI
+        # 玩客云等 32 位 ARM 安全封顶源图光栅化分辨率（避免 5760x1440 爆内存），硬件喷头超高精度通过 CUPS Resolution 直传
         render_dpi = 300 if req_dpi >= 600 else min(200, max(150, req_dpi))
     else:
         render_dpi = max(150, min(300, req_dpi))
 
-    page_w = int(round(210.0 / 25.4 * render_dpi))
-    page_h = int(round(297.0 / 25.4 * render_dpi))
-    paper_is_landscape = False
+    paper_w_mm, paper_h_mm, _ = resolve_printer_paper_dims(printer_name, paper_size)
+    page_w = int(round(paper_w_mm / 25.4 * render_dpi))
+    page_h = int(round(paper_h_mm / 25.4 * render_dpi))
+    paper_is_landscape = paper_w_mm > paper_h_mm
     target_mode = "L" if grayscale else "RGB"
     bg_color: Any = 255 if grayscale else (255, 255, 255)
 
@@ -1888,9 +2715,9 @@ def print_images_cups(
         _save_pdf(out_path)
         return len(composed_pages) * copies
 
-    # 若目标为 foo2zjs 机型（如 HP LaserJet 1020），直接跳过 PDF + Ghostscript，半色调转 PBM 经 foo2zjs 秒发
+    # 若目标为 foo2zjs 机型且处于默认 A4 普通纸 600DPI 单面，直接跳过 PDF + Ghostscript 秒发
     foo_profile = _detect_foo2zjs_profile(printer_name)
-    if foo_profile is not None:
+    if foo_profile is not None and _can_use_foo2zjs_fast_path(printer_name, paper_size, media_type, resolution, duplex):
         try:
             pbm_chunks = [_image_to_a4_600dpi_pbm_bytes(pg) for pg in composed_pages]
             if _send_pbm_pages_via_foo2zjs(printer_name, foo_profile, pbm_chunks, copies, job_title):
@@ -1911,8 +2738,14 @@ def print_images_cups(
             str(copies),
             "-t",
             safe_title,
-            "-o",
-            "media=A4",
+            *_build_cups_option_args(
+                printer_name=printer_name,
+                paper_size=paper_size,
+                media_type=media_type,
+                resolution=resolution,
+                grayscale=grayscale,
+                duplex=duplex,
+            ),
             str(tmp_pdf),
         ]
         proc = subprocess.run(
@@ -1931,6 +2764,86 @@ def print_images_cups(
     return len(composed_pages) * copies
 
 
+def _create_win32_dc_with_options(
+    printer_name: str,
+    paper_size: str = "",
+    media_type: str = "",
+    resolution: str = "",
+    grayscale: bool = True,
+    duplex: str = "one-sided",
+) -> Any:
+    """在 Windows 下基于打印机 DEVMODE 应用纸张/介质/精度/色彩/双面设置并创建打印 DC（失败优雅回退）"""
+    if not (HAS_WIN32 and win32gui is not None):
+        hDC = win32ui.CreateDC()
+        hDC.CreatePrinterDC(printer_name)
+        return hDC
+
+    caps = get_printer_capabilities(printer_name)
+    hPrinter = None
+    try:
+        hPrinter = win32print.OpenPrinter(printer_name)
+        info = win32print.GetPrinter(hPrinter, 2)
+        devmode = info.get("pDevMode")
+        if devmode is not None:
+            # 1. 纸张大小
+            if paper_size:
+                _, _, p_item = resolve_printer_paper_dims(printer_name, paper_size)
+                if p_item and p_item.get("win_paper_id"):
+                    devmode.PaperSize = int(p_item["win_paper_id"])
+                    devmode.Fields |= win32con.DM_PAPERSIZE
+
+            # 2. 纸张介质类型
+            if media_type:
+                low = media_type.strip().lower()
+                hit_m = next(
+                    (m for m in caps.get("media_types", []) if m["id"].lower() == low or m["label"].lower() == low),
+                    None,
+                )
+                if hit_m and hit_m.get("win_media_id") is not None:
+                    devmode.MediaType = int(hit_m["win_media_id"])
+                    devmode.Fields |= getattr(win32con, "DM_MEDIATYPE", 0x02000000)
+
+            # 3. 硬件分辨率
+            if resolution:
+                xy = _parse_resolution_xy(resolution)
+                if xy:
+                    devmode.PrintQuality = int(xy[0])
+                    devmode.YResolution = int(xy[1])
+                    devmode.Fields |= win32con.DM_PRINTQUALITY | win32con.DM_YRESOLUTION
+
+            # 4. 色彩模式
+            if caps.get("supports_color"):
+                devmode.Color = win32con.DMCOLOR_MONOCHROME if grayscale else win32con.DMCOLOR_COLOR
+                devmode.Fields |= win32con.DM_COLOR
+
+            # 5. 双面打印
+            if caps.get("supports_duplex"):
+                dup_map = {
+                    "one-sided": win32con.DMDUP_SIMPLEX,
+                    "two-sided-long-edge": win32con.DMDUP_VERTICAL,
+                    "two-sided-short-edge": win32con.DMDUP_HORIZONTAL,
+                }
+                if duplex in dup_map:
+                    devmode.Duplex = dup_map[duplex]
+                    devmode.Fields |= win32con.DM_DUPLEX
+
+            hdc_raw = win32gui.CreateDC("WINSPOOL", printer_name, devmode)
+            if hdc_raw:
+                return win32ui.CreateDCFromHandle(hdc_raw)
+    except Exception as exc:
+        logger.warning("Windows DEVMODE 定制失败，回退默认打印 DC (%s): %s", printer_name, exc)
+    finally:
+        if hPrinter:
+            try:
+                win32print.ClosePrinter(hPrinter)
+            except Exception:
+                pass
+
+    hDC = win32ui.CreateDC()
+    hDC.CreatePrinterDC(printer_name)
+    return hDC
+
+
 def print_images_gdi(
     printer_name: str,
     images: List[Image.Image],
@@ -1945,8 +2858,12 @@ def print_images_gdi(
     job_title: str = "ForinPrint",
     output_file: Optional[str] = None,
     dpi: int = 300,
+    paper_size: str = "",
+    media_type: str = "",
+    resolution: str = "",
+    duplex: str = "one-sided",
 ) -> int:
-    """跨平台打印入口：Windows 走原生 GDI，Linux/macOS 自动走 CUPS"""
+    """跨平台打印入口：Windows 走原生 GDI（含 DEVMODE 纸张/介质/精度/色彩/双面），Linux/macOS 自动走 CUPS"""
     if not HAS_WIN32:
         return print_images_cups(
             printer_name=printer_name,
@@ -1962,6 +2879,10 @@ def print_images_gdi(
             job_title=job_title,
             output_file=output_file,
             dpi=dpi,
+            paper_size=paper_size,
+            media_type=media_type,
+            resolution=resolution,
+            duplex=duplex,
         )
     if not images:
         raise ValueError("没有可打印的页面")
@@ -1971,8 +2892,14 @@ def print_images_gdi(
     if printer_name not in all_names:
         raise RuntimeError(f"找不到打印机 '{printer_name}'，请检查连接或刷新打印机列表。")
 
-    hDC = win32ui.CreateDC()
-    hDC.CreatePrinterDC(printer_name)
+    hDC = _create_win32_dc_with_options(
+        printer_name=printer_name,
+        paper_size=paper_size,
+        media_type=media_type,
+        resolution=resolution,
+        grayscale=grayscale,
+        duplex=duplex,
+    )
     printed_pages = 0
     doc_started = False
     try:

@@ -16,10 +16,12 @@ from .printer_engine import (
     SUPPORTED_PDF_EXTS,
     _IS_LOW_POWER_ARM,
     get_office_cached_pdf,
+    get_printer_capabilities,
     load_file_as_images,
     print_images_gdi,
     print_pdf_direct_cups,
     render_text_to_images,
+    resolve_printer_paper_dims,
 )
 
 logger = logging.getLogger(APP_NAME)
@@ -82,6 +84,56 @@ class JobManager:
             except Exception:
                 pass
 
+    def _resolve_job_options(
+        self,
+        printer_name: str,
+        paper_size: str = "",
+        media_type: str = "",
+        resolution: str = "",
+        duplex: str = "one-sided",
+        grayscale: bool = True,
+    ) -> Dict[str, Any]:
+        caps = get_printer_capabilities(printer_name)
+        eff_paper = (paper_size or caps.get("default_paper_size") or "A4").strip()
+        pw_mm, ph_mm, p_item = resolve_printer_paper_dims(printer_name, eff_paper)
+        paper_label = p_item["short"] if p_item else eff_paper
+
+        eff_media = (media_type or caps.get("default_media_type") or "Plain").strip()
+        m_low = eff_media.lower()
+        m_item = next(
+            (m for m in caps.get("media_types", []) if m["id"].lower() == m_low or m.get("cups_value", "").lower() == m_low or m["label"].lower() == m_low),
+            None,
+        )
+        media_label = m_item["label"] if m_item else ("普通纸" if m_low in ("plain", "standard", "auto", "") else eff_media)
+
+        eff_res = (resolution or caps.get("default_resolution") or "").strip()
+        r_low = eff_res.lower()
+        r_item = next(
+            (r for r in caps.get("resolutions", []) if r["id"].lower() == r_low or r.get("cups_value", "").lower() == r_low),
+            None,
+        )
+        res_label = f"{r_item['dpi_x']}×{r_item['dpi_y']} DPI" if r_item else eff_res
+        is_def_res = bool(r_item.get("is_default")) if r_item else True
+
+        supports_color = bool(caps.get("supports_color"))
+        eff_gray = True if not supports_color else bool(grayscale)
+        eff_duplex = duplex if (caps.get("supports_duplex") and duplex in ("one-sided", "two-sided-long-edge", "two-sided-short-edge")) else "one-sided"
+
+        return {
+            "paper_size": p_item["id"] if p_item else eff_paper,
+            "paper_size_label": paper_label,
+            "paper_width_mm": pw_mm,
+            "paper_height_mm": ph_mm,
+            "media_type": m_item["id"] if m_item else eff_media,
+            "media_type_label": media_label,
+            "resolution": r_item["id"] if r_item else eff_res,
+            "resolution_label": res_label,
+            "is_default_resolution": is_def_res,
+            "supports_color": supports_color,
+            "grayscale": eff_gray,
+            "duplex": eff_duplex,
+        }
+
     def submit_file_job(
         self,
         file_path: Path,
@@ -99,8 +151,11 @@ class JobManager:
         margin_right: Optional[float] = None,
         source: str = "web",
         output_file: Optional[str] = None,
+        paper_size: str = "",
+        media_type: str = "",
+        resolution: str = "",
+        duplex: str = "one-sided",
     ) -> Dict[str, Any]:
-        cfg = load_config()
         is_image = file_path.suffix.lower() in SUPPORTED_IMAGE_EXTS
         fallback_margin = 10.0 if is_image else 0.0
         m_top = clamp_margin_mm(
@@ -119,6 +174,14 @@ class JobManager:
             fallback_margin if margin_right is None else margin_right,
             default=fallback_margin,
         )
+        opts = self._resolve_job_options(
+            printer_name=printer_name,
+            paper_size=paper_size,
+            media_type=media_type,
+            resolution=resolution,
+            duplex=duplex,
+            grayscale=grayscale,
+        )
 
         job_id = uuid.uuid4().hex[:12]
         job: Dict[str, Any] = {
@@ -131,8 +194,19 @@ class JobManager:
             "page_range": page_range.strip(),
             "orientation": orientation,
             "fit_mode": fit_mode,
-            "grayscale": bool(grayscale),
+            "grayscale": opts["grayscale"],
+            "supports_color": opts["supports_color"],
             "dpi": int(dpi),
+            "paper_size": opts["paper_size"],
+            "paper_size_label": opts["paper_size_label"],
+            "paper_width_mm": opts["paper_width_mm"],
+            "paper_height_mm": opts["paper_height_mm"],
+            "media_type": opts["media_type"],
+            "media_type_label": opts["media_type_label"],
+            "resolution": opts["resolution"],
+            "resolution_label": opts["resolution_label"],
+            "is_default_resolution": opts["is_default_resolution"],
+            "duplex": opts["duplex"],
             "margin_top": m_top,
             "margin_bottom": m_bottom,
             "margin_left": m_left,
@@ -165,9 +239,21 @@ class JobManager:
         dpi: int = 300,
         source: str = "web",
         output_file: Optional[str] = None,
+        paper_size: str = "",
+        media_type: str = "",
+        resolution: str = "",
+        duplex: str = "one-sided",
     ) -> Dict[str, Any]:
         raw_title = (title or "").strip()[:40]
         display_title = raw_title or "快速便签"
+        opts = self._resolve_job_options(
+            printer_name=printer_name,
+            paper_size=paper_size,
+            media_type=media_type,
+            resolution=resolution,
+            duplex=duplex,
+            grayscale=grayscale,
+        )
         job_id = uuid.uuid4().hex[:12]
         saved_path = UPLOAD_DIR / f"{job_id}_note.txt"
         saved_path.write_text(text, encoding="utf-8")
@@ -184,8 +270,19 @@ class JobManager:
             "page_range": "",
             "orientation": "portrait",
             "fit_mode": "fit",
-            "grayscale": bool(grayscale),
+            "grayscale": opts["grayscale"],
+            "supports_color": opts["supports_color"],
             "dpi": int(dpi),
+            "paper_size": opts["paper_size"],
+            "paper_size_label": opts["paper_size_label"],
+            "paper_width_mm": opts["paper_width_mm"],
+            "paper_height_mm": opts["paper_height_mm"],
+            "media_type": opts["media_type"],
+            "media_type_label": opts["media_type_label"],
+            "resolution": opts["resolution"],
+            "resolution_label": opts["resolution_label"],
+            "is_default_resolution": opts["is_default_resolution"],
+            "duplex": opts["duplex"],
             "margin_top": 0.0,
             "margin_bottom": 0.0,
             "margin_left": 0.0,
@@ -228,6 +325,10 @@ class JobManager:
                     grayscale=old.get("grayscale", True),
                     dpi=old.get("dpi", 300),
                     source="reprint",
+                    paper_size=old.get("paper_size", ""),
+                    media_type=old.get("media_type", ""),
+                    resolution=old.get("resolution", ""),
+                    duplex=old.get("duplex", "one-sided"),
                 )
             return self.submit_file_job(
                 file_path=file_path,
@@ -244,6 +345,10 @@ class JobManager:
                 margin_left=old.get("margin_left", 10.0),
                 margin_right=old.get("margin_right", 10.0),
                 source="reprint",
+                paper_size=old.get("paper_size", ""),
+                media_type=old.get("media_type", ""),
+                resolution=old.get("resolution", ""),
+                duplex=old.get("duplex", "one-sided"),
             )
 
     def list_jobs(self, limit: int = 50) -> List[Dict[str, Any]]:
@@ -340,6 +445,11 @@ class JobManager:
                         page_range=job.get("page_range", ""),
                         orientation=job.get("orientation", "auto"),
                         job_title=job_title,
+                        paper_size=job.get("paper_size", ""),
+                        media_type=job.get("media_type", ""),
+                        resolution=job.get("resolution", ""),
+                        grayscale=job.get("grayscale", True),
+                        duplex=job.get("duplex", "one-sided"),
                     )
                     with self._lock:
                         job["total_pages"] = total_pages
@@ -356,6 +466,8 @@ class JobManager:
                             margin_left_mm=18.0,
                             margin_right_mm=18.0,
                             show_footer=True,
+                            paper_width_mm=float(job.get("paper_width_mm", 210.0)),
+                            paper_height_mm=float(job.get("paper_height_mm", 297.0)),
                         )
                         total_pages = len(images)
                         m_top = m_bottom = m_left = m_right = 0.0
@@ -384,6 +496,10 @@ class JobManager:
                         job_title=job_title,
                         output_file=job.get("output_file"),
                         dpi=eff_dpi,
+                        paper_size=job.get("paper_size", ""),
+                        media_type=job.get("media_type", ""),
+                        resolution=job.get("resolution", ""),
+                        duplex=job.get("duplex", "one-sided"),
                     )
 
                 with self._lock:

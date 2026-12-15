@@ -7,6 +7,18 @@
   const state = {
     printers: [],
     defaultPrinter: '',
+    filePaperId: 'A4',
+    fileMediaId: '',
+    fileResolution: '',
+    fileColorMode: 'gray',
+    fileDuplex: 'one-sided',
+    lastFilePrinter: '',
+    notePaperId: 'A4',
+    noteMediaId: '',
+    noteResolution: '',
+    noteDuplex: 'one-sided',
+    lastNotePrinter: '',
+    defaultGrayscaleSetting: true,
     uploadedFile: null,
     localFile: null,
     localPreviewUrl: null,
@@ -588,8 +600,351 @@
     if (notePrinterGroup) notePrinterGroup.classList.toggle('hidden', hideSinglePrinter);
     if (noteMetaRow) noteMetaRow.classList.toggle('single-col', hideSinglePrinter);
 
+    const curFilePrinter = $('#file-printer').value || state.defaultPrinter;
+    const curNotePrinter = $('#note-printer').value || state.defaultPrinter;
+    syncFilePrinterCapabilities(curFilePrinter !== state.lastFilePrinter);
+    syncNotePrinterCapabilities(curNotePrinter !== state.lastNotePrinter);
     updatePrinterBadge();
   }
+
+  // ==================== 打印机能力自适应与分组选择器 ====================
+
+  function getDefaultCapsFallback() {
+    return {
+      supports_color: false,
+      default_color: 'gray',
+      supports_duplex: false,
+      duplex_options: [{ id: 'one-sided', label: '单面打印' }],
+      paper_sizes: [
+        { id: 'A4', short: 'A4', label: 'A4 (210×297mm)', group: '常用纸张', width_mm: 210, height_mm: 297 },
+      ],
+      default_paper_size: 'A4',
+      media_types: [
+        { id: 'Plain', label: '普通纸', group: '常规纸张' },
+      ],
+      default_media_type: 'Plain',
+      resolutions: [
+        { id: '300x300', label: '300×300 DPI（快速）', dpi_x: 300, dpi_y: 300, is_default: false },
+        { id: '600x600', label: '600×600 DPI（标准高清 · 默认）', dpi_x: 600, dpi_y: 600, is_default: true },
+      ],
+      default_resolution: '600x600',
+    };
+  }
+
+  function getPrinterCaps(printerName) {
+    const p = state.printers.find((x) => x.name === printerName) || state.printers[0];
+    if (p && p.capabilities && Array.isArray(p.capabilities.paper_sizes) && p.capabilities.paper_sizes.length > 0) {
+      return p.capabilities;
+    }
+    return getDefaultCapsFallback();
+  }
+
+  function getPaperItem(printerName, paperId) {
+    const caps = getPrinterCaps(printerName);
+    return (
+      caps.paper_sizes.find((x) => x.id === paperId) ||
+      caps.paper_sizes.find((x) => x.id === caps.default_paper_size) ||
+      caps.paper_sizes[0]
+    );
+  }
+
+  function getSelectedEffectiveDpi() {
+    const resId = $('#file-resolution') ? $('#file-resolution').value : '';
+    const m = String(resId || '').match(/(\d+)\s*[xX×]\s*(\d+)/);
+    if (m) {
+      const hi = Math.max(parseInt(m[1], 10), parseInt(m[2], 10));
+      if (hi >= 1200) return '600';
+      if (hi >= 300) return '300';
+      return '150';
+    }
+    return '300';
+  }
+
+  function isFileGrayscaleSelected() {
+    const printerName = $('#file-printer').value || state.defaultPrinter;
+    const caps = getPrinterCaps(printerName);
+    if (!caps.supports_color) return true;
+    return ($('#file-color-mode') ? $('#file-color-mode').value : 'color') === 'gray';
+  }
+
+  function closeAllPickers() {
+    $$('.picker-popover').forEach((pop) => pop.classList.add('hidden'));
+    $$('.picker-trigger').forEach((btn) => btn.setAttribute('aria-expanded', 'false'));
+  }
+
+  function renderGroupedPickerList(listEl, items, currentId, query, onSelect) {
+    if (!listEl) return;
+    const kw = String(query || '').trim().toLowerCase();
+    const groups = [];
+    const groupMap = new Map();
+    items.forEach((it) => {
+      const gName = it.group || '其他';
+      if (kw) {
+        const hay = `${it.label || ''} ${it.short || ''} ${gName}`.toLowerCase();
+        if (!hay.includes(kw)) return;
+      }
+      if (!groupMap.has(gName)) {
+        const arr = [];
+        groupMap.set(gName, arr);
+        groups.push({ name: gName, items: arr });
+      }
+      groupMap.get(gName).push(it);
+    });
+
+    if (groups.length === 0) {
+      listEl.innerHTML = '<div class="picker-empty">未找到匹配项</div>';
+      return;
+    }
+
+    listEl.innerHTML = groups.map((g) => `
+      <div class="picker-group">
+        ${groups.length > 1 ? `<div class="picker-group-title">${escapeHtml(g.name)}</div>` : ''}
+        ${g.items.map((it) => {
+          const active = it.id === currentId;
+          return `<button type="button" class="picker-item${active ? ' active' : ''}" data-pick-id="${escapeHtml(it.id)}">
+            <span class="picker-item-text">${escapeHtml(it.label)}</span>
+            ${active ? '<span>✓</span>' : ''}
+          </button>`;
+        }).join('')}
+      </div>
+    `).join('');
+
+    listEl.querySelectorAll('.picker-item').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        onSelect(btn.dataset.pickId);
+        closeAllPickers();
+      });
+    });
+  }
+
+  function refreshPickerViews() {
+    const filePrinter = $('#file-printer').value || state.defaultPrinter;
+    const fileCaps = getPrinterCaps(filePrinter);
+    const fPaper = getPaperItem(filePrinter, state.filePaperId);
+    const fMedia = fileCaps.media_types.find((x) => x.id === state.fileMediaId) || fileCaps.media_types[0];
+    if ($('#lbl-file-paper') && fPaper) $('#lbl-file-paper').textContent = fPaper.label;
+    if ($('#lbl-file-media') && fMedia) $('#lbl-file-media').textContent = fMedia.label;
+
+    renderGroupedPickerList(
+      $('#list-file-paper'),
+      fileCaps.paper_sizes,
+      state.filePaperId,
+      $('#search-file-paper') ? $('#search-file-paper').value : '',
+      (id) => {
+        state.filePaperId = id;
+        refreshPickerViews();
+        syncMarginPreview();
+      }
+    );
+    renderGroupedPickerList(
+      $('#list-file-media'),
+      fileCaps.media_types,
+      state.fileMediaId,
+      '',
+      (id) => {
+        state.fileMediaId = id;
+        refreshPickerViews();
+      }
+    );
+
+    const notePrinter = $('#note-printer').value || state.defaultPrinter;
+    const noteCaps = getPrinterCaps(notePrinter);
+    const nPaper = getPaperItem(notePrinter, state.notePaperId);
+    const nMedia = noteCaps.media_types.find((x) => x.id === state.noteMediaId) || noteCaps.media_types[0];
+    if ($('#lbl-note-paper') && nPaper) $('#lbl-note-paper').textContent = nPaper.label;
+    if ($('#lbl-note-media') && nMedia) $('#lbl-note-media').textContent = nMedia.label;
+
+    renderGroupedPickerList(
+      $('#list-note-paper'),
+      noteCaps.paper_sizes,
+      state.notePaperId,
+      $('#search-note-paper') ? $('#search-note-paper').value : '',
+      (id) => {
+        if (state.notePaperId === id) return;
+        state.notePaperId = id;
+        refreshPickerViews();
+        updateNotePaperAspect();
+        if (hasNoteContent()) {
+          scheduleNotePreview(true);
+        }
+      }
+    );
+    renderGroupedPickerList(
+      $('#list-note-media'),
+      noteCaps.media_types,
+      state.noteMediaId,
+      '',
+      (id) => {
+        state.noteMediaId = id;
+        refreshPickerViews();
+      }
+    );
+  }
+
+  function syncFilePrinterCapabilities(resetToDefault = false) {
+    const printerName = $('#file-printer').value || state.defaultPrinter;
+    const caps = getPrinterCaps(printerName);
+    state.lastFilePrinter = printerName;
+
+    if (resetToDefault || !caps.paper_sizes.some((x) => x.id === state.filePaperId)) {
+      state.filePaperId = caps.default_paper_size || caps.paper_sizes[0].id;
+    }
+    if (resetToDefault || !caps.media_types.some((x) => x.id === state.fileMediaId)) {
+      state.fileMediaId = caps.default_media_type || caps.media_types[0].id;
+    }
+
+    const resSel = $('#file-resolution');
+    if (resSel) {
+      const prevRes = resSel.value;
+      resSel.innerHTML = caps.resolutions
+        .map((r) => `<option value="${escapeHtml(r.id)}">${escapeHtml(r.label)}</option>`)
+        .join('');
+      if (!resetToDefault && prevRes && caps.resolutions.some((r) => r.id === prevRes)) {
+        resSel.value = prevRes;
+      } else {
+        resSel.value = caps.default_resolution || caps.resolutions[0].id;
+      }
+      state.fileResolution = resSel.value;
+    }
+
+    const colorGroup = $('#file-color-group');
+    const colorSel = $('#file-color-mode');
+    if (colorGroup && colorSel) {
+      colorGroup.classList.toggle('hidden', !caps.supports_color);
+      if (caps.supports_color) {
+        if (resetToDefault) {
+          colorSel.value = caps.default_color || 'color';
+        }
+        state.fileColorMode = colorSel.value;
+      } else {
+        state.fileColorMode = 'gray';
+      }
+    }
+
+    const dupGroup = $('#file-duplex-group');
+    const dupSel = $('#file-duplex');
+    if (dupGroup && dupSel) {
+      dupGroup.classList.toggle('hidden', !caps.supports_duplex);
+      if (caps.supports_duplex) {
+        const prevDup = dupSel.value;
+        dupSel.innerHTML = (caps.duplex_options || [])
+          .map((d) => `<option value="${escapeHtml(d.id)}">${escapeHtml(d.label)}</option>`)
+          .join('');
+        dupSel.value = (!resetToDefault && prevDup && caps.duplex_options.some((d) => d.id === prevDup))
+          ? prevDup
+          : 'one-sided';
+        state.fileDuplex = dupSel.value;
+      } else {
+        state.fileDuplex = 'one-sided';
+      }
+    }
+
+    const advRow = $('#file-advanced-row');
+    if (advRow) {
+      advRow.classList.toggle('single-col', !caps.supports_color);
+    }
+
+    refreshPickerViews();
+    syncMarginPreview();
+  }
+
+  function syncNotePrinterCapabilities(resetToDefault = false) {
+    const printerName = $('#note-printer').value || state.defaultPrinter;
+    const caps = getPrinterCaps(printerName);
+    state.lastNotePrinter = printerName;
+
+    if (resetToDefault || !caps.paper_sizes.some((x) => x.id === state.notePaperId)) {
+      state.notePaperId = caps.default_paper_size || caps.paper_sizes[0].id;
+    }
+    if (resetToDefault || !caps.media_types.some((x) => x.id === state.noteMediaId)) {
+      state.noteMediaId = caps.default_media_type || caps.media_types[0].id;
+    }
+
+    const resSel = $('#note-resolution');
+    if (resSel) {
+      const prevRes = resSel.value;
+      resSel.innerHTML = caps.resolutions
+        .map((r) => `<option value="${escapeHtml(r.id)}">${escapeHtml(r.label)}</option>`)
+        .join('');
+      if (!resetToDefault && prevRes && caps.resolutions.some((r) => r.id === prevRes)) {
+        resSel.value = prevRes;
+      } else {
+        resSel.value = caps.default_resolution || caps.resolutions[0].id;
+      }
+      state.noteResolution = resSel.value;
+    }
+
+    const dupGroup = $('#note-duplex-group');
+    const dupSel = $('#note-duplex');
+    const extraRow = $('#note-extra-row');
+    if (dupGroup && dupSel) {
+      dupGroup.classList.toggle('hidden', !caps.supports_duplex);
+      if (caps.supports_duplex) {
+        const prevDup = dupSel.value;
+        dupSel.innerHTML = (caps.duplex_options || [])
+          .map((d) => `<option value="${escapeHtml(d.id)}">${escapeHtml(d.label)}</option>`)
+          .join('');
+        dupSel.value = (!resetToDefault && prevDup && caps.duplex_options.some((d) => d.id === prevDup))
+          ? prevDup
+          : 'one-sided';
+        state.noteDuplex = dupSel.value;
+      } else {
+        state.noteDuplex = 'one-sided';
+      }
+    }
+    if (extraRow) {
+      extraRow.classList.toggle('single-col', !caps.supports_duplex);
+    }
+
+    refreshPickerViews();
+    updateNotePaperAspect();
+  }
+
+  function updateNotePaperAspect() {
+    const notePrinter = $('#note-printer').value || state.defaultPrinter;
+    const pItem = getPaperItem(notePrinter, state.notePaperId);
+    const sheet = $('#note-a4-sheet');
+    if (sheet && pItem) {
+      sheet.style.aspectRatio = `${pItem.width_mm} / ${pItem.height_mm}`;
+    }
+  }
+
+  // 绑定 4 个自定义分组选择器开关与搜索
+  [
+    ['#btn-file-paper', '#pop-file-paper', '#search-file-paper'],
+    ['#btn-file-media', '#pop-file-media', null],
+    ['#btn-note-paper', '#pop-note-paper', '#search-note-paper'],
+    ['#btn-note-media', '#pop-note-media', null],
+  ].forEach(([btnSel, popSel, searchSel]) => {
+    const btn = $(btnSel);
+    const pop = $(popSel);
+    if (!btn || !pop) return;
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const willOpen = pop.classList.contains('hidden');
+      closeAllPickers();
+      if (willOpen) {
+        pop.classList.remove('hidden');
+        btn.setAttribute('aria-expanded', 'true');
+        if (searchSel && $(searchSel)) {
+          $(searchSel).value = '';
+          refreshPickerViews();
+          setTimeout(() => $(searchSel).focus(), 30);
+        } else {
+          refreshPickerViews();
+        }
+      }
+    });
+    pop.addEventListener('click', (e) => e.stopPropagation());
+  });
+
+  if ($('#search-file-paper')) $('#search-file-paper').addEventListener('input', refreshPickerViews);
+  if ($('#search-note-paper')) $('#search-note-paper').addEventListener('input', refreshPickerViews);
+  document.addEventListener('click', closeAllPickers);
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeAllPickers();
+  });
 
   async function loadPrinters(force = false) {
     const data = await apiFetch(force ? '/api/printers?force=1' : '/api/printers');
@@ -626,7 +981,36 @@
     badge.title = `${p.name} · ${detail}（自动刷新中，点击可立即检查）`;
   }
 
-  $('#file-printer').addEventListener('change', updatePrinterBadge);
+  $('#file-printer').addEventListener('change', () => {
+    syncFilePrinterCapabilities(true);
+    updatePrinterBadge();
+  });
+  $('#note-printer').addEventListener('change', () => {
+    syncNotePrinterCapabilities(true);
+    if (hasNoteContent()) {
+      scheduleNotePreview(true);
+    }
+  });
+  if ($('#file-color-mode')) {
+    $('#file-color-mode').addEventListener('change', () => {
+      state.fileColorMode = $('#file-color-mode').value;
+      syncMarginPreview();
+    });
+  }
+  if ($('#file-duplex')) {
+    $('#file-duplex').addEventListener('change', () => {
+      state.fileDuplex = $('#file-duplex').value;
+      syncMarginPreview();
+    });
+  }
+  if ($('#note-duplex')) {
+    $('#note-duplex').addEventListener('change', () => {
+      state.noteDuplex = $('#note-duplex').value;
+      if (state.noteTotalPages > 0) {
+        updateNotePreviewBadgeText(state.noteTotalPages);
+      }
+    });
+  }
 
   $('#printer-badge').addEventListener('click', (e) => {
     const anchor = e.currentTarget;
@@ -636,8 +1020,7 @@
   });
 
   function applySettings(s) {
-    $('#file-dpi').value = String(s.default_dpi || 300);
-    $('#file-grayscale').checked = Boolean(s.default_grayscale);
+    state.defaultGrayscaleSetting = Boolean(s.default_grayscale);
     $('#set-default-dpi').value = String(s.default_dpi || 300);
     $('#set-default-grayscale').checked = Boolean(s.default_grayscale);
     $('#set-default-printer').value = s.default_printer || state.defaultPrinter;
@@ -714,10 +1097,18 @@
   function syncMarginPreview() {
     const m = getMargins();
     const isLandscape = resolvePreviewLandscape();
-    const paperW = isLandscape ? 297 : 210;
+    const printerName = $('#file-printer').value || state.defaultPrinter;
+    const caps = getPrinterCaps(printerName);
+    const pItem = getPaperItem(printerName, state.filePaperId);
+    const baseShort = Math.min(pItem.width_mm || 210, pItem.height_mm || 297);
+    const baseLong = Math.max(pItem.width_mm || 210, pItem.height_mm || 297);
+    const paperW = isLandscape ? baseLong : baseShort;
+    const paperH = isLandscape ? baseShort : baseLong;
+
     const sheet = $('#a4-sheet');
     if (sheet) {
       sheet.classList.toggle('is-landscape', isLandscape);
+      sheet.style.aspectRatio = `${paperW} / ${paperH}`;
       // CSS 中四边 padding 百分比均相对于包含块宽度计算，因此统一除以 paperW 即可精确按毫米等比缩放
       sheet.style.paddingTop = `${(m.top / paperW) * 100}%`;
       sheet.style.paddingBottom = `${(m.bottom / paperW) * 100}%`;
@@ -727,13 +1118,18 @@
     const img = $('#preview-img');
     if (img) {
       img.classList.toggle('fit-fill', $('#file-fit').value === 'fill');
+      img.classList.toggle('is-grayscale-preview', caps.supports_color && state.fileColorMode === 'gray');
     }
     const uniform = m.top === m.bottom && m.top === m.left && m.top === m.right;
     const dirTag = isLandscape ? '横向' : '纵向';
     const marginTag = uniform
       ? (m.top === 0 ? '无边距' : `边距 ${m.top}mm`)
       : `边距 ${m.top}/${m.right}/${m.bottom}/${m.left}mm`;
-    $('#preview-margin-tag').textContent = `${dirTag} · ${marginTag}`;
+    const tagParts = [pItem.short || 'A4', dirTag, marginTag];
+    if (caps.supports_duplex && state.fileDuplex && state.fileDuplex !== 'one-sided') {
+      tagParts.push('双面');
+    }
+    $('#preview-margin-tag').textContent = tagParts.join(' · ');
 
     $$('.preset-btn').forEach((b) => {
       const val = parseFloat(b.dataset.margin);
@@ -1286,7 +1682,7 @@
     if (!/\.(jpe?g|png|webp)$/.test(name) || file.size < 1.5 * 1024 * 1024) {
       return file;
     }
-    const dpiVal = parseInt($('#file-dpi') ? $('#file-dpi').value : '300', 10) || 300;
+    const dpiVal = parseInt(getSelectedEffectiveDpi(), 10) || 300;
     const maxEdge = dpiVal >= 600 ? 4800 : 3200;
 
     let bitmap = null;
@@ -1454,7 +1850,7 @@
   function startBackgroundFullPreUpload(file, isImage, sessionSeq) {
     abortPreUpload();
     const mySeq = ++state.preUploadSeq;
-    const curDpi = $('#file-dpi') ? $('#file-dpi').value : '300';
+    const curDpi = getSelectedEffectiveDpi();
     const task = {
       id: mySeq,
       kind: 'full',
@@ -1559,7 +1955,7 @@
 
     task.promise = (async () => {
       try {
-        const curDpi = $('#file-dpi') ? $('#file-dpi').value : '300';
+        const curDpi = getSelectedEffectiveDpi();
         const miniFile = await extractOrRenderPdfSubsetLocal(file, state.localPdfDoc, indices, curDpi);
         if (isStale()) throw new Error('上传已取消');
 
@@ -1660,16 +2056,19 @@
     handlePageRangeChanged();
   });
 
-  $('#file-dpi').addEventListener('change', () => {
-    const info = state.uploadedFile;
-    if (!info || info.type !== 'image' || !state.localFile || state.localFile.size < 1.5 * 1024 * 1024) {
-      return;
-    }
-    const curDpi = $('#file-dpi').value;
-    if (state.fullSavedDpi === curDpi && state.fullSavedName) return;
-    state.fullSavedName = null;
-    startBackgroundFullPreUpload(state.localFile, true, state.fileSessionSeq);
-  });
+  if ($('#file-resolution')) {
+    $('#file-resolution').addEventListener('change', () => {
+      state.fileResolution = $('#file-resolution').value;
+      const info = state.uploadedFile;
+      if (!info || info.type !== 'image' || !state.localFile || state.localFile.size < 1.5 * 1024 * 1024) {
+        return;
+      }
+      const curDpi = getSelectedEffectiveDpi();
+      if (state.fullSavedDpi === curDpi && state.fullSavedName) return;
+      state.fullSavedName = null;
+      startBackgroundFullPreUpload(state.localFile, true, state.fileSessionSeq);
+    });
+  }
 
   async function handleFileSelected(file) {
     const overlay = $('#upload-status-overlay');
@@ -2076,7 +2475,7 @@
     try {
       const m = getMargins();
       const rawPageRange = $('#file-pages').value.trim();
-      const curDpi = $('#file-dpi').value;
+      const curDpi = getSelectedEffectiveDpi();
       const fd = new FormData();
       let displayFilename = info.filename;
       let effectivePageRange = rawPageRange;
@@ -2168,8 +2567,12 @@
       fd.append('page_range', effectivePageRange);
       fd.append('orientation', $('#file-orientation').value);
       fd.append('fit_mode', $('#file-fit').value);
-      fd.append('grayscale', $('#file-grayscale').checked ? 'true' : 'false');
+      fd.append('grayscale', isFileGrayscaleSelected() ? 'true' : 'false');
       fd.append('dpi', curDpi);
+      fd.append('paper_size', state.filePaperId || 'A4');
+      fd.append('media_type', state.fileMediaId || '');
+      fd.append('resolution', $('#file-resolution') ? $('#file-resolution').value : '');
+      fd.append('duplex', state.fileDuplex || 'one-sided');
       fd.append('margin_top', String(m.top));
       fd.append('margin_bottom', String(m.bottom));
       fd.append('margin_left', String(m.left));
@@ -2239,6 +2642,16 @@
     badge.textContent = '';
   }
 
+  function updateNotePreviewBadgeText(totalPages) {
+    const notePrinter = $('#note-printer').value || state.defaultPrinter;
+    const caps = getPrinterCaps(notePrinter);
+    const pItem = getPaperItem(notePrinter, state.notePaperId);
+    const badge = $('#note-preview-badge');
+    badge.className = 'status-pill pill-ok';
+    const dupTag = (caps.supports_duplex && state.noteDuplex && state.noteDuplex !== 'one-sided') ? ' · 双面' : '';
+    badge.textContent = `${pItem.short || 'A4'}${dupTag} · 共 ${totalPages} 页`;
+  }
+
   function applyNotePreviewView(url, curPage, totalPages) {
     state.noteTotalPages = totalPages;
     state.notePreviewPage = curPage;
@@ -2248,9 +2661,7 @@
     imgEl.classList.remove('hidden');
     $('#note-preview-placeholder').classList.add('hidden');
 
-    const badge = $('#note-preview-badge');
-    badge.className = 'status-pill pill-ok';
-    badge.textContent = `A4 · 共 ${totalPages} 页`;
+    updateNotePreviewBadgeText(totalPages);
 
     const pager = $('#note-preview-pager');
     if (totalPages > 1) {
@@ -2271,9 +2682,11 @@
       return;
     }
 
+    const notePrinter = $('#note-printer').value || state.defaultPrinter;
+    const pItem = getPaperItem(notePrinter, state.notePaperId);
     const fontSize = parseInt($('#note-fontsize').value, 10) || 12;
     const reqPage = state.notePreviewPage;
-    const cacheKey = `${title}\u0000${fontSize}\u0000${reqPage}\u0000${text}`;
+    const cacheKey = `${pItem.id}\u0000${pItem.width_mm}x${pItem.height_mm}\u0000${title}\u0000${fontSize}\u0000${reqPage}\u0000${text}`;
     const cached = state.notePreviewCache.get(cacheKey);
     if (cached) {
       applyNotePreviewView(cached.url, cached.curPage, cached.totalPages);
@@ -2299,6 +2712,10 @@
           text,
           font_size: fontSize,
           page: reqPage,
+          printer: notePrinter,
+          paper_size: pItem.id,
+          paper_width_mm: pItem.width_mm,
+          paper_height_mm: pItem.height_mm,
         }),
         signal: controller.signal,
       });
@@ -2418,6 +2835,10 @@
           font_size: parseInt($('#note-fontsize').value, 10) || 12,
           copies: parseInt($('#note-copies').value, 10) || 1,
           grayscale: true,
+          paper_size: state.notePaperId || 'A4',
+          media_type: state.noteMediaId || '',
+          resolution: $('#note-resolution') ? $('#note-resolution').value : '',
+          duplex: state.noteDuplex || 'one-sided',
         }),
       });
       toast('已提交打印', 'success', btn);
@@ -2466,6 +2887,26 @@
       item.className = 'job-item';
       const pageInfo = job.printed_pages ? ` · 实打 ${job.printed_pages} 页` : '';
       const rangeInfo = job.page_range ? ` · 页码 ${job.page_range}` : '';
+      const optTags = [];
+      if (job.paper_size_label && job.paper_size_label.toUpperCase() !== 'A4') {
+        optTags.push(`<span class="job-tag">${escapeHtml(job.paper_size_label)}</span>`);
+      }
+      if (job.media_type_label && job.media_type_label !== '普通纸') {
+        optTags.push(`<span class="job-tag">${escapeHtml(job.media_type_label)}</span>`);
+      }
+      if (job.is_default_resolution === false && job.resolution_label) {
+        optTags.push(`<span class="job-tag">${escapeHtml(job.resolution_label)}</span>`);
+      }
+      if (job.duplex === 'two-sided-long-edge') {
+        optTags.push('<span class="job-tag tag-duplex">长边双面</span>');
+      } else if (job.duplex === 'two-sided-short-edge') {
+        optTags.push('<span class="job-tag tag-duplex">短边双面</span>');
+      }
+      if (job.supports_color) {
+        optTags.push(job.grayscale
+          ? '<span class="job-tag tag-muted">黑白</span>'
+          : '<span class="job-tag">彩色</span>');
+      }
       item.innerHTML = `
         <div class="job-info">
           <div class="job-title">
@@ -2473,7 +2914,9 @@
             ${statusBadge(job.status)}
           </div>
           <div class="job-meta">
-            打印机：${escapeHtml(job.printer)} · ${job.copies} 份${rangeInfo}${pageInfo} · ${job.created_at}
+            <span>打印机：${escapeHtml(job.printer)} · ${job.copies} 份${rangeInfo}${pageInfo}</span>
+            ${optTags.join('')}
+            <span>· ${escapeHtml(job.created_at)}</span>
           </div>
           ${job.error ? `<div class="job-error">错误：${escapeHtml(job.error)}</div>` : ''}
         </div>

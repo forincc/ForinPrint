@@ -107,12 +107,20 @@ body {
   display: flex;
   align-items: center;
   gap: 12px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.brand > div {
+  min-width: 0;
+  flex: 1;
 }
 
 .brand-logo {
   width: 36px;
   height: 36px;
   border-radius: 10px;
+  flex-shrink: 0;
   box-shadow: 0 2px 8px rgba(37, 99, 235, 0.22);
 }
 
@@ -121,17 +129,38 @@ body {
   font-weight: 700;
   letter-spacing: -0.01em;
   line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .subtitle {
   font-size: 12px;
   color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .topbar-actions {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 48%;
+  justify-content: flex-end;
+}
+
+#printer-badge {
+  max-width: 100%;
+  min-width: 0;
+}
+
+#printer-badge-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .status-pill {
@@ -343,9 +372,10 @@ body {
   height: 100%;
 }
 
-/* 文件打印页桌面端固定双栏等高，选择文件前后与展开四边边距均不发生高度跳变 */
+/* 文件打印页桌面端双栏自然等高，容纳自适应纸张/介质/双面选项不溢出 */
 #tab-file .grid-2col > .card {
-  height: 620px;
+  min-height: 620px;
+  height: auto;
 }
 
 #tab-file .file-stage-wrap,
@@ -354,7 +384,7 @@ body {
 }
 
 #tab-file .a4-stage {
-  min-height: 0;
+  min-height: 380px;
   overflow: hidden;
   padding: 16px;
 }
@@ -363,7 +393,7 @@ body {
   width: auto;
   height: 100%;
   max-width: 100%;
-  max-height: 100%;
+  max-height: 440px;
   aspect-ratio: 210 / 297;
   transition: padding 0.15s ease, aspect-ratio 0.18s ease, width 0.18s ease, height 0.18s ease;
 }
@@ -372,12 +402,12 @@ body {
   width: 100%;
   height: auto;
   max-width: 100%;
-  max-height: 100%;
+  max-height: 440px;
   aspect-ratio: 297 / 210;
 }
 
 #tab-file #file-print-form.form-stack {
-  gap: 20px;
+  gap: 16px;
 }
 
 #tab-file #btn-submit-file {
@@ -724,6 +754,11 @@ body {
   max-width: 100%;
   max-height: 100%;
   object-fit: contain;
+  transition: filter 0.18s ease;
+}
+
+.preview-img.is-grayscale-preview {
+  filter: grayscale(100%) contrast(1.05);
 }
 
 .preview-img.fit-fill {
@@ -785,6 +820,149 @@ body {
 
 .form-row-2.single-col {
   grid-template-columns: 1fr;
+}
+
+.form-group.span-full {
+  grid-column: 1 / -1;
+}
+
+/* 自定义分组可滚动选择器（纸张大小 / 纸张类型） */
+.picker-root {
+  position: relative;
+}
+
+.picker-trigger {
+  width: 100%;
+  padding: 10px 12px;
+  font-size: 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-alt);
+  color: var(--text);
+  font-family: inherit;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.picker-trigger:hover {
+  border-color: var(--primary);
+}
+
+.picker-trigger[aria-expanded="true"] {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--primary-soft);
+}
+
+.picker-trigger-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.picker-arrow {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  background-image: var(--select-arrow);
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: 14px 14px;
+}
+
+.picker-popover {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 60;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.16);
+  overflow: hidden;
+  min-width: 210px;
+}
+
+.picker-search-wrap {
+  padding: 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-alt);
+}
+
+.picker-search {
+  width: 100%;
+  padding: 7px 10px !important;
+  font-size: 12.5px !important;
+  border-radius: 8px !important;
+  background: var(--surface) !important;
+}
+
+.picker-list {
+  max-height: 248px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 6px;
+}
+
+.picker-group + .picker-group {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.picker-group-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 3px 8px 4px;
+}
+
+.picker-item {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+
+.picker-item:hover {
+  background: var(--surface-alt);
+}
+
+.picker-item.active {
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.picker-item-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.picker-empty {
+  padding: 16px 8px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--muted);
 }
 
 .form-group {
@@ -1079,6 +1257,30 @@ textarea {
   font-size: 12px;
   color: var(--muted);
   margin-top: 4px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+
+.job-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--primary);
+}
+
+.job-tag.tag-muted {
+  color: var(--muted);
+}
+
+.job-tag.tag-duplex {
+  color: var(--success);
 }
 
 .job-error {
@@ -1269,7 +1471,11 @@ textarea {
     grid-template-columns: 1fr;
   }
   #tab-file .grid-2col > .card {
+    min-height: 0;
     height: auto;
+  }
+  .picker-popover {
+    min-width: 0;
   }
   #tab-file .a4-stage {
     min-height: 300px;
