@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -941,8 +942,75 @@ def encode_preview_pil(img: Image.Image, quality: int = 72) -> Tuple[bytes, str]
     return buf.getvalue(), "image/jpeg"
 
 
+def _is_cups_usb_device_connected(
+    uri: str,
+    sys_usb_root: Path = Path("/sys/bus/usb/devices"),
+) -> Optional[bool]:
+    """
+    通过读取 Linux 内核 /sys/bus/usb/devices 毫秒级检测 CUPS USB 打印机是否真实在线。
+    CUPS 的 lpstat -p 在空闲时不会轮询 USB 总线，拔线或关机后仍会报告 idle；
+    通过 sysfs 核对真实 USB 设备可实时感知拔线/断电（返回 None 表示非 USB 打印机或非 sysfs 环境，不干预）。
+    """
+    raw_uri = (uri or "").strip()
+    low_uri = raw_uri.lower()
+    if not (low_uri.startswith("usb://") or low_uri.startswith("hp:/usb/")):
+        return None
+    if not sys_usb_root.is_dir():
+        return None
+
+    parsed = urllib.parse.urlsplit(raw_uri)
+    qs = urllib.parse.parse_qs(parsed.query)
+    want_serial = (qs.get("serial", [""])[0] or "").strip().lower()
+
+    if low_uri.startswith("hp:/usb/"):
+        want_vendor = "hp"
+        want_product = urllib.parse.unquote(parsed.path.split("/usb/", 1)[-1]).replace("_", " ").strip().lower()
+    else:
+        want_vendor = urllib.parse.unquote(parsed.netloc or "").replace("_", " ").strip().lower()
+        want_product = urllib.parse.unquote((parsed.path or "").lstrip("/")).replace("_", " ").strip().lower()
+
+    def _read_attr(dev_dir: Path, attr: str) -> str:
+        fp = dev_dir / attr
+        if not fp.is_file():
+            return ""
+        try:
+            return fp.read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            return ""
+
+    devices: List[Dict[str, str]] = []
+    try:
+        for entry in sys_usb_root.iterdir():
+            if ":" in entry.name or not entry.is_dir():
+                continue
+            vid = _read_attr(entry, "idVendor").lower()
+            if not vid or vid == "1d6b":  # 跳过 Linux Foundation 虚拟 Root Hub
+                continue
+            devices.append(
+                {
+                    "serial": _read_attr(entry, "serial").lower(),
+                    "manufacturer": _read_attr(entry, "manufacturer").replace("_", " ").lower(),
+                    "product": _read_attr(entry, "product").replace("_", " ").lower(),
+                }
+            )
+    except OSError:
+        return None
+
+    if want_serial:
+        return any(d["serial"] == want_serial for d in devices)
+
+    tokens = [t for t in re.split(r"[\s\-_/]+", want_product) if len(t) >= 2]
+    if not tokens and want_vendor:
+        tokens = [want_vendor]
+    for d in devices:
+        hay = f"{d['manufacturer']} {d['product']}"
+        if tokens and all(tok in hay for tok in tokens):
+            return True
+    return False
+
+
 def _list_printers_cups() -> List[Dict[str, Any]]:
-    """通过单次 CUPS CLI（直连本地 Unix Socket）枚举打印机与 4 态状态，零 DNS/多次子进程开销"""
+    """通过单次 CUPS CLI（直连本地 Unix Socket）+ Linux sysfs USB 检测枚举打印机与真实 4 态状态"""
     lpstat_bin = shutil.which("lpstat")
     if not lpstat_bin:
         return []
@@ -953,7 +1021,7 @@ def _list_printers_cups() -> List[Dict[str, Any]]:
         cmd.extend(["-h", "/run/cups/cups.sock"])
     elif Path("/var/run/cups/cups.sock").exists():
         cmd.extend(["-h", "/var/run/cups/cups.sock"])
-    cmd.extend(["-p", "-d", "-o"])
+    cmd.extend(["-p", "-d", "-o", "-v"])
 
     try:
         proc = subprocess.run(
@@ -972,6 +1040,7 @@ def _list_printers_cups() -> List[Dict[str, Any]]:
 
     default_printer = ""
     jobs_per_printer: Dict[str, int] = {}
+    device_uri_map: Dict[str, str] = {}
     printers_raw: List[Dict[str, str]] = []
     in_printer_block = False
 
@@ -993,6 +1062,11 @@ def _list_printers_cups() -> List[Dict[str, Any]]:
             continue
 
         in_printer_block = False
+        if line.startswith("device for ") and ":" in line:
+            m_dev = re.match(r"^device for\s+(\S+?):\s*(.+)$", line)
+            if m_dev:
+                device_uri_map[m_dev.group(1).strip()] = m_dev.group(2).strip()
+            continue
         if line.startswith("system default destination:"):
             default_printer = line.split(":", 1)[1].strip()
             continue
@@ -1011,6 +1085,7 @@ def _list_printers_cups() -> List[Dict[str, Any]]:
         st_low = item["state_line"].lower()
         extra = item["extra"]
         extra_low = extra.lower()
+        uri = device_uri_map.get(name, "")
 
         if "now printing" in st_low:
             status_text, is_ready, status_level = "忙碌", True, "busy"
@@ -1036,11 +1111,17 @@ def _list_printers_cups() -> List[Dict[str, Any]]:
             status_text, is_ready, status_level = "就绪", True, "ready"
             status_detail = extra or item["state_line"]
 
+        # 实时核验 USB 打印机在内核总线是否真实连接（解决 CUPS 空闲时拔线/断电仍误报 idle 的问题）
+        usb_online = _is_cups_usb_device_connected(uri)
+        if usb_online is False:
+            status_text, is_ready, status_level = "脱机", False, "offline"
+            status_detail = "USB 数据线未连接或打印机已关机"
+
         result.append(
             {
                 "name": name,
                 "driver": "CUPS",
-                "port": "CUPS",
+                "port": uri or "CUPS",
                 "status_text": status_text,
                 "status_detail": status_detail,
                 "status_level": status_level,
