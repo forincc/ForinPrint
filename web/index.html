@@ -9,7 +9,7 @@
   <title>ForinPrint - 跨平台远程打印</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/static/styles.css?v=41" />
+  <link rel="stylesheet" href="/static/styles.css?v=42" />
 </head>
 <body>
   <!-- 登录验证遮罩（仅远端开启 PIN 密码时显示，本机始终免密） -->
@@ -149,9 +149,6 @@
                     <span class="picker-arrow"></span>
                   </button>
                   <div id="pop-file-paper" class="picker-popover hidden">
-                    <div class="picker-search-wrap">
-                      <input id="search-file-paper" type="text" class="picker-search" placeholder="搜索纸张，如 A5 / 6寸 / 信封..." />
-                    </div>
                     <div id="list-file-paper" class="picker-list"></div>
                   </div>
                 </div>
@@ -306,9 +303,6 @@
                     <span class="picker-arrow"></span>
                   </button>
                   <div id="pop-note-paper" class="picker-popover hidden">
-                    <div class="picker-search-wrap">
-                      <input id="search-note-paper" type="text" class="picker-search" placeholder="搜索纸张..." />
-                    </div>
                     <div id="list-note-paper" class="picker-list"></div>
                   </div>
                 </div>
@@ -545,6 +539,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=41"></script>
+  <script src="/static/app.js?v=42"></script>
 </body>
 </html>

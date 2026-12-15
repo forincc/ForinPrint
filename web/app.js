@@ -721,8 +721,6 @@
   function positionPopoverSmart(triggerEl, popEl) {
     if (!triggerEl || !popEl) return;
     const listEl = popEl.querySelector('.picker-list');
-    const searchWrap = popEl.querySelector('.picker-search-wrap');
-    const searchH = searchWrap ? searchWrap.offsetHeight : 0;
 
     // 先重置为默认向下测量所需高度
     popEl.classList.remove('open-up', 'open-sheet');
@@ -734,10 +732,10 @@
     const headerH = ($('.topbar') && $('.topbar').offsetHeight) ? $('.topbar').offsetHeight : 58;
     const spaceBelow = Math.max(0, viewH - rect.bottom - 14);
     const spaceAbove = Math.max(0, rect.top - headerH - 12);
-    const desiredH = Math.min(260 + searchH + 16, popEl.scrollHeight || (260 + searchH + 16));
+    const desiredH = Math.min(276, popEl.scrollHeight || 276);
 
     // 三级自适应：1) 下方够用向下展开；2) 下方不够但上方够用向上展开；3) 上下都不够（如卡在视口正中/横屏）自动升格为底部抽屉/居中浮层
-    const minComfortH = Math.min(desiredH, searchWrap ? 220 : 180);
+    const minComfortH = Math.min(desiredH, 180);
     if (Math.max(spaceBelow, spaceAbove) < minComfortH) {
       ensureSheetHeader(triggerEl, popEl);
       popEl.classList.add('open-sheet');
@@ -750,7 +748,7 @@
 
     const avail = openUp ? spaceAbove : spaceBelow;
     if (listEl) {
-      const listMax = Math.max(120, Math.min(260, avail - searchH - 14));
+      const listMax = Math.max(120, Math.min(260, avail - 14));
       listEl.style.maxHeight = `${listMax}px`;
     }
   }
@@ -843,17 +841,12 @@
     });
   }
 
-  function renderGroupedPickerList(listEl, items, currentId, query, onSelect) {
+  function renderGroupedPickerList(listEl, items, currentId, onSelect) {
     if (!listEl) return;
-    const kw = String(query || '').trim().toLowerCase();
     const groups = [];
     const groupMap = new Map();
     items.forEach((it) => {
       const gName = it.group || '其他';
-      if (kw) {
-        const hay = `${it.label || ''} ${it.short || ''} ${gName}`.toLowerCase();
-        if (!hay.includes(kw)) return;
-      }
       if (!groupMap.has(gName)) {
         const arr = [];
         groupMap.set(gName, arr);
@@ -863,7 +856,7 @@
     });
 
     if (groups.length === 0) {
-      listEl.innerHTML = '<div class="picker-empty">未找到匹配项</div>';
+      listEl.innerHTML = '<div class="picker-empty">暂无可选项</div>';
       return;
     }
 
@@ -901,7 +894,6 @@
       $('#list-file-paper'),
       fileCaps.paper_sizes,
       state.filePaperId,
-      $('#search-file-paper') ? $('#search-file-paper').value : '',
       (id) => {
         state.filePaperId = id;
         refreshPickerViews();
@@ -912,7 +904,6 @@
       $('#list-file-media'),
       fileCaps.media_types,
       state.fileMediaId,
-      '',
       (id) => {
         state.fileMediaId = id;
         refreshPickerViews();
@@ -930,7 +921,6 @@
       $('#list-note-paper'),
       noteCaps.paper_sizes,
       state.notePaperId,
-      $('#search-note-paper') ? $('#search-note-paper').value : '',
       (id) => {
         if (state.notePaperId === id) return;
         state.notePaperId = id;
@@ -945,7 +935,6 @@
       $('#list-note-media'),
       noteCaps.media_types,
       state.noteMediaId,
-      '',
       (id) => {
         state.noteMediaId = id;
         refreshPickerViews();
@@ -1086,13 +1075,13 @@
     }
   }
 
-  // 绑定 4 个自定义分组选择器开关与搜索
+  // 绑定 4 个自定义分组选择器开关
   [
-    ['#btn-file-paper', '#pop-file-paper', '#search-file-paper'],
-    ['#btn-file-media', '#pop-file-media', null],
-    ['#btn-note-paper', '#pop-note-paper', '#search-note-paper'],
-    ['#btn-note-media', '#pop-note-media', null],
-  ].forEach(([btnSel, popSel, searchSel]) => {
+    ['#btn-file-paper', '#pop-file-paper'],
+    ['#btn-file-media', '#pop-file-media'],
+    ['#btn-note-paper', '#pop-note-paper'],
+    ['#btn-note-media', '#pop-note-media'],
+  ].forEach(([btnSel, popSel]) => {
     const btn = $(btnSel);
     const pop = $(popSel);
     if (!btn || !pop) return;
@@ -1101,26 +1090,23 @@
       const willOpen = pop.classList.contains('hidden');
       closeAllPickers();
       if (willOpen) {
-        if (searchSel && $(searchSel)) {
-          $(searchSel).value = '';
-        }
         refreshPickerViews();
         pop.classList.remove('hidden');
         btn.setAttribute('aria-expanded', 'true');
         positionPopoverSmart(btn, pop);
-        // 仅桌面端自动聚焦搜索框，避免手机端一展开下拉就被软键盘顶起遮挡列表
-        if (searchSel && $(searchSel) && window.innerWidth > 820) {
-          setTimeout(() => $(searchSel).focus(), 30);
-        }
       }
     });
     pop.addEventListener('click', (e) => e.stopPropagation());
   });
 
-  if ($('#search-file-paper')) $('#search-file-paper').addEventListener('input', refreshPickerViews);
-  if ($('#search-note-paper')) $('#search-note-paper').addEventListener('input', refreshPickerViews);
+  let lastWindowWidth = window.innerWidth;
   document.addEventListener('click', closeAllPickers);
-  window.addEventListener('resize', closeAllPickers);
+  window.addEventListener('resize', () => {
+    if (Math.abs(window.innerWidth - lastWindowWidth) > 20) {
+      lastWindowWidth = window.innerWidth;
+      closeAllPickers();
+    }
+  });
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') closeAllPickers();
   });
