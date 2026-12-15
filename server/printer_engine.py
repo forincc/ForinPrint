@@ -375,7 +375,21 @@ def _normalize_media_item(
         label, group, rank = "标签纸 / 不干胶", "特殊介质", 20
     elif any(k in low for k in ("env", "信封")):
         label, group, rank = "信封", "特殊介质", 21
-    elif any(k in low for k in ("card", "rough", "vellum", "卡片")):
+    elif any(k in low for k in ("prepunched", "punched", "打孔")):
+        label, group, rank = "打孔纸", "特殊介质", 25
+    elif any(k in low for k in ("vellum", "描图", "硫酸纸")):
+        label, group, rank = "描图纸 / 硫酸纸", "特殊介质", 26
+    elif any(k in low for k in ("cotton", "棉纸")):
+        label, group, rank = "棉纸", "常规纸张", 5
+    elif any(k in low for k in ("midweight", "中磅")):
+        label, group, rank = "中磅纸", "常规纸张", 1
+    elif any(k in low for k in ("extraheavy", "ultraheavy", "超厚", "超重")):
+        label, group, rank = "超厚纸 / 超重磅纸", "常规纸张", 3
+    elif any(k in low for k in ("brochure", "宣传册", "铜版")):
+        label, group, rank = "铜版纸 / 宣传册纸", "特殊介质", 27
+    elif any(k in low for k in ("archive", "存档")):
+        label, group, rank = "存档纸", "常规纸张", 6
+    elif any(k in low for k in ("card", "rough", "卡片")):
         label, group, rank = "卡片纸", "特殊介质", 22
     elif any(k in low for k in ("transparen", "film", "胶片", "投影片")):
         label, group, rank = "透明胶片", "特殊介质", 23
