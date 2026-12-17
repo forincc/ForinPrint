@@ -1298,6 +1298,13 @@ textarea {
   width: 100%;
 }
 
+.btn-clear-pin {
+  align-self: flex-start;
+  padding: 8px 18px;
+  font-size: 13px;
+  border-radius: 9px;
+}
+
 /* Jobs list */
 .jobs-list {
   display: flex;

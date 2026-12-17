@@ -180,6 +180,16 @@ def _is_private_lan_ip(ip_str: str) -> bool:
         return False
 
 
+def _is_direct_lan(request: Request) -> bool:
+    """判断是否为打印主机本机或同局域网直连（任何经过 Cloudflare / 反向代理的外网流量一律返回 False）"""
+    if _has_proxy_headers(request):
+        return False
+    if _is_localhost(request):
+        return True
+    client_ip = request.client.host if request.client else ""
+    return _is_private_lan_ip(client_ip)
+
+
 def _can_manage_host(request: Request) -> bool:
     """
     判断是否允许打开「扫码与设置」及修改服务配置：
@@ -204,8 +214,8 @@ def verify_auth(
     request: Request,
     x_print_pin: Optional[str] = Header(default=None, alias="X-Print-Pin"),
 ) -> None:
-    # 本机浏览器访问始终免密放行，方便直接管理
-    if _is_localhost(request):
+    # 本机与同局域网直连设备免密放行，仅公网远程访问需要校验密码
+    if _is_direct_lan(request):
         return
 
     cfg = load_config()
@@ -323,9 +333,9 @@ def _effective_public_url(cfg: Dict[str, Any]) -> str:
 def auth_status(request: Request):
     cfg = load_config()
     pin = (cfg.get("pin") or "").strip()
-    is_local = _is_localhost(request)
+    is_lan = _is_direct_lan(request)
     can_manage = _can_manage_host(request)
-    if is_local or not pin:
+    if is_lan or not pin:
         return {"pin_enabled": bool(pin), "authenticated": True, "is_localhost": can_manage}
 
     cookie_token = request.cookies.get("forinprint_token", "")
@@ -454,9 +464,9 @@ def api_bootstrap(request: Request):
     """首屏合并初始化接口：一次请求返回鉴权、系统信息、打印机、设置与任务队列，大幅减少公网 RTT"""
     cfg = load_config()
     pin = (cfg.get("pin") or "").strip()
-    is_local = _is_localhost(request)
+    is_lan = _is_direct_lan(request)
     can_manage = _can_manage_host(request)
-    if is_local or not pin:
+    if is_lan or not pin:
         authenticated = True
     else:
         cookie_token = request.cookies.get("forinprint_token", "")

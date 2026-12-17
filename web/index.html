@@ -9,7 +9,7 @@
   <title>ForinPrint - 跨平台远程打印</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/static/styles.css?v=44" />
+  <link rel="stylesheet" href="/static/styles.css?v=45" />
 </head>
 <body>
   <!-- 登录验证遮罩（仅远端开启 PIN 密码时显示，本机始终免密） -->
@@ -466,7 +466,7 @@
               <img id="qr-image" class="qr-img" alt="访问二维码" />
               <div id="access-urls" class="url-list"></div>
               <div class="tip-box">
-                <strong>使用提示：</strong>同 Wi-Fi 下直接扫码即可打印；若开启了公网穿透或填入了公网地址，<strong>强烈建议在「打印服务配置」中设置访问密码 (PIN)</strong>，确保外网访问安全。
+                <strong>使用提示：</strong>同 Wi-Fi 下直接扫码即可打印；若开启了公网穿透或填入了公网地址，<strong>强烈建议在「打印服务配置」中设置公网访问密码</strong>，确保外网访问安全。
               </div>
             </div>
           </div>
@@ -500,10 +500,9 @@
               </div>
 
               <div class="form-group">
-                <label for="set-pin">访问密码 (PIN) <span id="pin-status-tag" class="muted small"></span></label>
-                <input id="set-pin" type="password" placeholder="输入要设置的访问密码（留空不开启）" autocomplete="new-password" />
-                <button id="btn-clear-pin" type="button" class="btn btn-danger-ghost btn-block hidden">清空密码</button>
-                <div class="muted small">仅限制手机/局域网与外网设备，打印主机本机始终免密</div>
+                <label for="set-pin">公网访问密码 <span id="pin-status-tag" class="muted small"></span></label>
+                <input id="set-pin" type="password" placeholder="输入要设置的公网访问密码（留空不开启）" autocomplete="new-password" />
+                <button id="btn-clear-pin" type="button" class="btn btn-primary btn-clear-pin hidden">清空密码</button>
               </div>
 
               <div class="form-group">
@@ -540,6 +539,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=44"></script>
+  <script src="/static/app.js?v=45"></script>
 </body>
 </html>
