@@ -9,7 +9,7 @@
   <title>ForinPrint - 跨平台远程打印</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/static/styles.css?v=45" />
+  <link rel="stylesheet" href="/static/styles.css?v=46" />
 </head>
 <body>
   <!-- 登录验证遮罩（仅远端开启 PIN 密码时显示，本机始终免密） -->
@@ -519,14 +519,13 @@
               <hr class="divider" />
 
               <div class="form-group">
-                <label class="switch-label">
-                  <input id="set-watch-enabled" type="checkbox" />
-                  <span>开启「监控文件夹」自动打印</span>
-                </label>
-              </div>
-
-              <div class="form-group">
-                <label for="set-watch-path">监控目录路径</label>
+                <div class="label-row">
+                  <label for="set-watch-path">监控目录路径</label>
+                  <label class="toggle-switch" title="开启或关闭监控文件夹自动打印">
+                    <input id="set-watch-enabled" type="checkbox" />
+                    <span class="toggle-track"></span>
+                  </label>
+                </div>
                 <input id="set-watch-path" type="text" placeholder="例如 D:\OneDrive\AutoPrint" />
                 <div class="muted small">放入该目录的文档将自动打印并归档到 Printed 子目录</div>
               </div>
@@ -539,6 +538,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=45"></script>
+  <script src="/static/app.js?v=46"></script>
 </body>
 </html>
