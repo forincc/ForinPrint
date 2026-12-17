@@ -9,7 +9,7 @@
   <title>ForinPrint - 跨平台远程打印</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/static/styles.css?v=43" />
+  <link rel="stylesheet" href="/static/styles.css?v=44" />
 </head>
 <body>
   <!-- 登录验证遮罩（仅远端开启 PIN 密码时显示，本机始终免密） -->
@@ -19,10 +19,10 @@
       <h2>ForinPrint 远程打印</h2>
       <form id="login-form">
         <input id="login-pin" type="password" inputmode="text" placeholder="请输入访问密码 (PIN)" autocomplete="current-password" required />
-        <p class="muted login-tip">打印主机「扫码与设置」页面中可清空密码</p>
         <button type="submit" class="btn btn-primary btn-block">解锁进入</button>
       </form>
       <div id="login-error" class="error-text hidden"></div>
+      <p class="login-tip">打印主机「扫码与设置」页面中可清空密码</p>
     </div>
   </div>
 
@@ -540,6 +540,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=43"></script>
+  <script src="/static/app.js?v=44"></script>
 </body>
 </html>
