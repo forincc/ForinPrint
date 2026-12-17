@@ -2213,10 +2213,61 @@ def _cups_socket_args() -> List[str]:
     return []
 
 
-def _wait_cups_job_done(printer_name: str, lp_stdout: str, timeout_sec: float = 180.0) -> None:
+class CupsJobError(RuntimeError):
+    """CUPS 作业已下发但打印超时、卡单或打印机中途脱机（不应回退重发，避免重复堵死队列）"""
+
+
+def _cancel_cups_job(cups_job_id: str, printer_name: str = "") -> None:
+    """清理 CUPS 中卡死的僵尸作业，并尝试恢复队列接收状态，防止蓝灯一直闪烁阻塞后续任务"""
+    cancel_bin = shutil.which("cancel")
+    if cancel_bin and cups_job_id:
+        try:
+            subprocess.run(
+                [cancel_bin, *_cups_socket_args(), cups_job_id],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=8,
+            )
+        except Exception:
+            pass
+    cupsenable_bin = shutil.which("cupsenable")
+    if cupsenable_bin and printer_name:
+        try:
+            subprocess.run(
+                [cupsenable_bin, *_cups_socket_args(), printer_name],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=8,
+            )
+        except Exception:
+            pass
+
+
+def _ensure_cups_printer_online(printer_name: str) -> None:
+    """下发 CUPS 作业前实时核验 USB 打印机是否在线，避免脱机/断电时把作业塞进队列死等"""
+    printers = _list_printers_cups() if not HAS_WIN32 else list_printers(force_refresh=True)
+    if not printers:
+        return
+    target = next((p for p in printers if p["name"] == printer_name), None)
+    if target is None:
+        if not HAS_WIN32:
+            raise RuntimeError(f"找不到 CUPS 打印机 '{printer_name}'，请检查打印机连接或 CUPS 配置。")
+        return
+    if target.get("status_level") == "offline":
+        raise CupsJobError(f"打印机「{printer_name}」当前已脱机（请检查电源与 USB 数据线）")
+
+
+def _wait_cups_job_done(
+    printer_name: str,
+    lp_stdout: str,
+    expected_pages: int = 1,
+    timeout_sec: Optional[float] = None,
+) -> None:
     """
-    等待 CUPS 后台真正完成渲染与下发打印（避免 lp 刚入队就返回，导致队列提前几十秒显示“已完成”）。
-    通过本地 Unix Socket 轻量轮询 lpstat -W not-completed -o，待该作业离开未完成队列即返回。
+    等待 CUPS 后台真正完成渲染与下发打印：
+    1. 按页数动态计算合理超时（单页约 90s，多页自动延长，上限 600s）；
+    2. 轮询期间若打印机中途被暂停/断联持续 15s 或超时仍未完成，自动 cancel 清理僵尸作业并抛出 CupsJobError，
+       避免队列误标「已完成」以及玩客云一直闪蓝灯卡死。
     """
     m = re.search(r"request id is\s+(\S+)", lp_stdout or "")
     if not m:
@@ -2226,9 +2277,16 @@ def _wait_cups_job_done(printer_name: str, lp_stdout: str, timeout_sec: float = 
     if not cups_job_id or not lpstat_bin:
         return
 
+    if timeout_sec is None:
+        pages = max(1, int(expected_pages or 1))
+        eff_timeout = min(600.0, max(90.0, pages * 25.0 + 45.0))
+    else:
+        eff_timeout = max(5.0, float(timeout_sec))
+
     env = {**os.environ, "LC_ALL": "C", "LANG": "C"}
-    cmd = [lpstat_bin, *_cups_socket_args(), "-W", "not-completed", "-o", printer_name]
-    deadline = time.monotonic() + max(10.0, float(timeout_sec))
+    cmd = [lpstat_bin, *_cups_socket_args(), "-W", "not-completed", "-o", printer_name, "-p", printer_name]
+    deadline = time.monotonic() + eff_timeout
+    stalled_since: Optional[float] = None
 
     # 稍等 0.4s 让 CUPS 登记队列，再每秒轮询直到作业真正打印/下发结束
     time.sleep(0.4)
@@ -2246,15 +2304,52 @@ def _wait_cups_job_done(printer_name: str, lp_stdout: str, timeout_sec: float = 
             )
             if proc.returncode != 0:
                 return
+            out = proc.stdout or ""
+            lines = out.splitlines()
             still_active = any(
                 line.strip().startswith(f"{cups_job_id} ") or line.strip() == cups_job_id
-                for line in (proc.stdout or "").splitlines()
+                for line in lines
             )
             if not still_active:
                 return
+
+            low_out = out.lower()
+            is_stalled_hint = any(
+                kw in low_out
+                for kw in (
+                    "waiting for printer",
+                    "unplugged",
+                    "not connected",
+                    "offline",
+                    "disabled since",
+                    "paused",
+                    "out of paper",
+                    "media-empty",
+                    "paper jam",
+                )
+            )
+            if is_stalled_hint:
+                if stalled_since is None:
+                    stalled_since = time.monotonic()
+                elif time.monotonic() - stalled_since >= 15.0:
+                    _cancel_cups_job(cups_job_id, printer_name)
+                    raise CupsJobError(
+                        "打印机未响应或已脱机，已自动取消卡住的任务（请检查缺纸、卡纸、电源或 USB 数据线）"
+                    )
+            else:
+                stalled_since = None
+        except CupsJobError:
+            raise
         except Exception:
             return
         time.sleep(1.0)
+
+    # 超时仍滞留在 CUPS 活跃队列中 -> 自动清理僵尸作业并明确报错，防止误标完成和蓝灯死闪
+    logger.warning("CUPS 作业 %s 等待超过 %.0fs 未完成，自动取消清理", cups_job_id, eff_timeout)
+    _cancel_cups_job(cups_job_id, printer_name)
+    raise CupsJobError(
+        "打印机长时间未响应，已自动取消卡住的队列任务（请检查打印机是否缺纸、卡纸、电源关闭或重启打印机后重试）"
+    )
 
 
 _FOO2ZJS_PROFILE_CACHE: Dict[str, Optional[Dict[str, Any]]] = {}
@@ -2445,7 +2540,11 @@ def _send_pbm_pages_via_foo2zjs(
         )
         if proc_lp.returncode != 0:
             return False
-        _wait_cups_job_done(printer_name, proc_lp.stdout or "")
+        _wait_cups_job_done(
+            printer_name,
+            proc_lp.stdout or "",
+            expected_pages=len(pbm_sources) * max(1, int(copies)),
+        )
         t_lp = time.perf_counter() - t_lp0
         logger.info(
             "foo2zjs 极速直通完成 (%s, %d页, %.1fKB): 编码=%.2fs, 出纸等待=%.2fs",
@@ -2524,6 +2623,8 @@ def _try_print_pdf_foo2zjs(
 
             logger.info("foo2zjs PDF 点阵准备完成 (%d页): 耗时=%.2fs", len(pbm_sources), time.perf_counter() - t0)
             return _send_pbm_pages_via_foo2zjs(printer_name, profile, pbm_sources, copies, job_title)
+    except CupsJobError:
+        raise
     except Exception as exc:
         logger.warning("foo2zjs PDF 直通异常，回退标准 CUPS: %s", exc)
         return False
@@ -2641,6 +2742,7 @@ def print_pdf_direct_cups(
         raise RuntimeError("当前系统未安装 CUPS 客户端（缺少 lp 命令），请确认 CUPS 已正确安装。")
 
     copies = max(1, min(99, int(copies)))
+    _ensure_cups_printer_online(printer_name)
     total_pages = _get_pdf_total_pages(pdf_path)
     indices = parse_page_range(page_range, total_pages)
 
@@ -2701,7 +2803,7 @@ def print_pdf_direct_cups(
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()
         raise RuntimeError(f"CUPS 提交打印失败: {err or f'退出码 {proc.returncode}'}")
-    _wait_cups_job_done(printer_name, proc.stdout or "")
+    _wait_cups_job_done(printer_name, proc.stdout or "", expected_pages=len(indices) * copies)
     return len(indices) * copies, total_pages
 
 
@@ -2734,11 +2836,7 @@ def print_images_cups(
 
     copies = max(1, min(99, int(copies)))
     if not output_file:
-        all_names = [p["name"] for p in list_printers()]
-        if all_names and printer_name not in all_names:
-            all_names = [p["name"] for p in list_printers(force_refresh=True)]
-        if printer_name not in all_names:
-            raise RuntimeError(f"找不到 CUPS 打印机 '{printer_name}'，请检查打印机连接或 CUPS 配置。")
+        _ensure_cups_printer_online(printer_name)
 
     req_dpi = int(dpi or 300)
     res_xy = _parse_resolution_xy(resolution) if resolution else None
@@ -2853,6 +2951,8 @@ def print_images_cups(
             pbm_chunks = [_image_to_a4_600dpi_pbm_bytes(pg) for pg in composed_pages]
             if _send_pbm_pages_via_foo2zjs(printer_name, foo_profile, pbm_chunks, copies, job_title):
                 return len(composed_pages) * copies
+        except CupsJobError:
+            raise
         except Exception:
             pass
 
@@ -2891,7 +2991,7 @@ def print_images_cups(
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or "").strip()
             raise RuntimeError(f"CUPS 提交打印失败: {err or f'退出码 {proc.returncode}'}")
-        _wait_cups_job_done(printer_name, proc.stdout or "")
+        _wait_cups_job_done(printer_name, proc.stdout or "", expected_pages=len(composed_pages) * copies)
     return len(composed_pages) * copies
 
 
