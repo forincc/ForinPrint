@@ -213,7 +213,7 @@ def verify_auth(
     if not pin:
         return
 
-    if x_print_pin and hmac.compare_digest(x_print_pin.strip(), pin):
+    if isinstance(x_print_pin, str) and x_print_pin and hmac.compare_digest(x_print_pin.strip(), pin):
         return
 
     cookie_token = request.cookies.get("forinprint_token", "")
@@ -224,7 +224,10 @@ def verify_auth(
     raise HTTPException(status_code=401, detail="需要输入访问密码（PIN）")
 
 
-def verify_localhost_only(request: Request) -> None:
+def verify_localhost_only(
+    request: Request,
+    x_print_pin: Optional[str] = Header(default=None, alias="X-Print-Pin"),
+) -> None:
     if not _can_manage_host(request):
         msg = (
             "此系统操作仅允许在打印主机本机浏览器中执行"
@@ -232,7 +235,7 @@ def verify_localhost_only(request: Request) -> None:
             else "此系统操作仅允许在局域网内访问时执行，公网访问已禁用管理权限"
         )
         raise HTTPException(status_code=403, detail=msg)
-    verify_auth(request)
+    verify_auth(request, x_print_pin=x_print_pin)
 
 
 class LoginPayload(BaseModel):

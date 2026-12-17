@@ -1184,6 +1184,23 @@
       .catch((err) => toast(err.message || '刷新失败', 'error', anchor));
   });
 
+  function syncPinFieldUI(pinEnabled) {
+    const enabled = Boolean(pinEnabled);
+    const pinInput = $('#set-pin');
+    const clearBtn = $('#btn-clear-pin');
+    const statusTag = $('#pin-status-tag');
+    if (statusTag) {
+      statusTag.textContent = enabled ? '（当前已开启密码保护）' : '（当前未设置密码）';
+    }
+    if (pinInput) {
+      pinInput.classList.toggle('hidden', enabled);
+      if (enabled) pinInput.value = '';
+    }
+    if (clearBtn) {
+      clearBtn.classList.toggle('hidden', !enabled);
+    }
+  }
+
   function applySettings(s) {
     state.defaultGrayscaleSetting = Boolean(s.default_grayscale);
     $('#set-default-dpi').value = String(s.default_dpi || 300);
@@ -1194,7 +1211,7 @@
     $('#set-watch-enabled').checked = Boolean(s.watch_folder_enabled);
     $('#set-watch-path').value = s.watch_folder_path || '';
     $('#set-public-url').value = s.public_url || '';
-    $('#pin-status-tag').textContent = s.pin_enabled ? '（当前已开启密码保护）' : '（当前未设置密码）';
+    syncPinFieldUI(s.pin_enabled);
     const cfTag = $('#cf-token-status-tag');
     if (cfTag) cfTag.textContent = s.cloudflared_token_set ? '（已配置固定隧道）' : '（未配置）';
 
@@ -3166,6 +3183,29 @@
 
   // ==================== 服务配置表单 ====================
 
+  if ($('#btn-clear-pin')) {
+    $('#btn-clear-pin').addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        await apiFetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pin: '' }),
+        });
+        syncPinFieldUI(false);
+        toast('已清空密码，可直接输入新密码或保持免密', 'success', $('#set-pin') || btn);
+        if ($('#set-pin')) {
+          $('#set-pin').focus();
+        }
+      } catch (err) {
+        toast(err.message, 'error', btn);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
   $('#settings-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const payload = {
@@ -3176,10 +3216,9 @@
       watch_folder_path: $('#set-watch-path').value.trim(),
       public_url: $('#set-public-url').value.trim(),
     };
-    const rawPin = $('#set-pin').value.trim();
-    if (rawPin === 'CLEAR') {
-      payload.pin = '';
-    } else if (rawPin) {
+    const pinInput = $('#set-pin');
+    const rawPin = (pinInput && !pinInput.classList.contains('hidden')) ? pinInput.value.trim() : '';
+    if (rawPin) {
       payload.pin = rawPin;
     }
     const rawToken = $('#set-cf-token').value.trim();

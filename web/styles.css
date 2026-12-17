@@ -1476,6 +1476,12 @@ textarea {
   border-radius: 14px;
 }
 
+.login-tip {
+  font-size: 12px;
+  line-height: 1.45;
+  margin: -4px 0 2px;
+}
+
 .login-card form {
   display: flex;
   flex-direction: column;

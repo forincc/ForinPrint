@@ -9,7 +9,7 @@
   <title>ForinPrint - 跨平台远程打印</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/static/styles.css?v=42" />
+  <link rel="stylesheet" href="/static/styles.css?v=43" />
 </head>
 <body>
   <!-- 登录验证遮罩（仅远端开启 PIN 密码时显示，本机始终免密） -->
@@ -17,9 +17,9 @@
     <div class="login-card">
       <img src="/static/icon.svg" alt="ForinPrint" class="login-logo" />
       <h2>ForinPrint 远程打印</h2>
-      <p class="muted">此打印服务已开启密码保护，请输入访问密码</p>
       <form id="login-form">
         <input id="login-pin" type="password" inputmode="text" placeholder="请输入访问密码 (PIN)" autocomplete="current-password" required />
+        <p class="muted login-tip">打印主机「扫码与设置」页面中可清空密码</p>
         <button type="submit" class="btn btn-primary btn-block">解锁进入</button>
       </form>
       <div id="login-error" class="error-text hidden"></div>
@@ -501,7 +501,8 @@
 
               <div class="form-group">
                 <label for="set-pin">访问密码 (PIN) <span id="pin-status-tag" class="muted small"></span></label>
-                <input id="set-pin" type="password" placeholder="留空不修改；输入 CLEAR 可取消密码" />
+                <input id="set-pin" type="password" placeholder="输入要设置的访问密码（留空不开启）" autocomplete="new-password" />
+                <button id="btn-clear-pin" type="button" class="btn btn-danger-ghost btn-block hidden">清空密码</button>
                 <div class="muted small">仅限制手机/局域网与外网设备，打印主机本机始终免密</div>
               </div>
 
@@ -539,6 +540,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=42"></script>
+  <script src="/static/app.js?v=43"></script>
 </body>
 </html>
