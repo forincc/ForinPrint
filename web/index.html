@@ -9,7 +9,7 @@
   <title>ForinPrint - 跨平台远程打印</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/static/styles.css?v=46" />
+  <link rel="stylesheet" href="/static/styles.css?v=47" />
 </head>
 <body>
   <!-- 登录验证遮罩（仅远端开启 PIN 密码时显示，本机始终免密） -->
@@ -482,16 +482,15 @@
                 <select id="set-default-printer"></select>
               </div>
 
-              <div class="form-row-2">
+              <div id="settings-quality-row" class="form-row-2 single-col">
                 <div class="form-group">
-                  <label for="set-default-dpi">默认清晰度</label>
-                  <select id="set-default-dpi">
-                    <option value="150">150 DPI</option>
-                    <option value="300">300 DPI（推荐）</option>
-                    <option value="600">600 DPI</option>
+                  <label for="set-default-resolution">默认打印精度</label>
+                  <select id="set-default-resolution">
+                    <option value="300x300">300×300 DPI（快速）</option>
+                    <option value="600x600" selected>600×600 DPI（标准高清 · 默认）</option>
                   </select>
                 </div>
-                <div class="form-group checkbox-align">
+                <div id="set-default-grayscale-group" class="form-group checkbox-align hidden">
                   <label class="switch-label">
                     <input id="set-default-grayscale" type="checkbox" checked />
                     <span>默认黑白优化</span>
@@ -538,6 +537,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=46"></script>
+  <script src="/static/app.js?v=47"></script>
 </body>
 </html>

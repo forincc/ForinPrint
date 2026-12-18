@@ -5,6 +5,7 @@ import io
 import ipaddress
 import os
 import platform
+import re
 import sys
 import uuid
 from contextlib import asynccontextmanager
@@ -280,6 +281,7 @@ class TextPreviewPayload(BaseModel):
 class SettingsPayload(BaseModel):
     pin: Optional[str] = None
     default_printer: Optional[str] = None
+    default_resolution: Optional[str] = None
     default_dpi: Optional[int] = None
     default_grayscale: Optional[bool] = None
     default_margin_top_mm: Optional[float] = None
@@ -421,10 +423,32 @@ def _build_system_info_dict(cfg: Dict[str, Any], is_local: bool) -> Dict[str, An
     }
 
 
+def _resolution_to_dpi(resolution: str, fallback: int = 300) -> int:
+    text = (resolution or "").strip()
+    m = re.search(r"(\d{2,4})\s*[xX×]\s*(\d{2,4})", text)
+    if m:
+        hi = max(int(m.group(1)), int(m.group(2)))
+        if hi >= 1200:
+            return 600
+        if hi >= 300:
+            return 300
+        return 150
+    m2 = re.search(r"(\d{2,4})", text)
+    if m2:
+        hi = int(m2.group(1))
+        if hi >= 1200:
+            return 600
+        if hi >= 300:
+            return 300
+        return 150
+    return max(150, min(600, int(fallback or 300)))
+
+
 def _build_settings_dict(cfg: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "pin_enabled": bool((cfg.get("pin") or "").strip()),
         "default_printer": cfg.get("default_printer", ""),
+        "default_resolution": cfg.get("default_resolution", ""),
         "default_dpi": cfg.get("default_dpi", 300),
         "default_grayscale": cfg.get("default_grayscale", True),
         "default_margin_top_mm": cfg.get("default_margin_top_mm", 0.0),
@@ -719,6 +743,7 @@ async def api_print_file(
     else:
         raise HTTPException(status_code=400, detail="请提供要打印的文件")
 
+    eff_res = (resolution or "").strip() or (cfg.get("default_resolution") or "").strip()
     job = job_manager.submit_file_job(
         file_path=saved_path,
         original_name=orig_name,
@@ -737,7 +762,7 @@ async def api_print_file(
         output_file=output_file.strip() or None,
         paper_size=paper_size,
         media_type=media_type,
-        resolution=resolution,
+        resolution=eff_res,
         duplex=duplex,
     )
     return {"ok": True, "job": job, "saved_name": saved_path.name}
@@ -790,6 +815,8 @@ def api_print_text(payload: TextPrintPayload):
         raise HTTPException(status_code=400, detail="打印内容不能为空")
     cfg = load_config()
     target_printer = _pick_printer(payload.printer, cfg)
+    eff_res = (payload.resolution or "").strip() or (cfg.get("default_resolution") or "").strip()
+    eff_dpi = _resolution_to_dpi(eff_res, int(cfg.get("default_dpi", 300)))
     job = job_manager.submit_text_job(
         text=payload.text,
         title=payload.title,
@@ -797,12 +824,12 @@ def api_print_text(payload: TextPrintPayload):
         copies=payload.copies,
         font_size=payload.font_size,
         grayscale=payload.grayscale,
-        dpi=int(cfg.get("default_dpi", 300)),
+        dpi=eff_dpi,
         source="web_note",
         output_file=(payload.output_file or "").strip() or None,
         paper_size=payload.paper_size,
         media_type=payload.media_type,
-        resolution=payload.resolution,
+        resolution=eff_res,
         duplex=payload.duplex,
     )
     return {"ok": True, "job": job}
@@ -874,6 +901,10 @@ def api_update_settings(payload: SettingsPayload, response: Response):
 
     if payload.default_printer is not None:
         cfg["default_printer"] = payload.default_printer.strip()
+    if payload.default_resolution is not None:
+        cfg["default_resolution"] = payload.default_resolution.strip()
+        if cfg["default_resolution"] and payload.default_dpi is None:
+            cfg["default_dpi"] = _resolution_to_dpi(cfg["default_resolution"], int(cfg.get("default_dpi", 300)))
     if payload.default_dpi is not None:
         cfg["default_dpi"] = max(150, min(600, int(payload.default_dpi)))
     if payload.default_grayscale is not None:

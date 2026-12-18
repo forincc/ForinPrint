@@ -160,6 +160,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "pin": "",
     "secret_key": "",
     "default_printer": "",
+    "default_resolution": "",
     "default_dpi": 300,
     "default_grayscale": True,
     "default_margin_top_mm": 0.0,

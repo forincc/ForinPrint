@@ -18,7 +18,10 @@
     noteResolution: '',
     noteDuplex: 'one-sided',
     lastNotePrinter: '',
+    lastSettingsPrinter: '',
+    defaultResolutionSetting: '',
     defaultGrayscaleSetting: true,
+    settingsLoaded: false,
     uploadedFile: null,
     localFile: null,
     localPreviewUrl: null,
@@ -604,8 +607,10 @@
 
     const curFilePrinter = $('#file-printer').value || state.defaultPrinter;
     const curNotePrinter = $('#note-printer').value || state.defaultPrinter;
+    const curSettingsPrinter = $('#set-default-printer').value || state.defaultPrinter;
     syncFilePrinterCapabilities(curFilePrinter !== state.lastFilePrinter);
     syncNotePrinterCapabilities(curNotePrinter !== state.lastNotePrinter);
+    syncSettingsPrinterCapabilities(curSettingsPrinter !== state.lastSettingsPrinter);
     updatePrinterBadge();
   }
 
@@ -650,16 +655,32 @@
     );
   }
 
-  function getSelectedEffectiveDpi() {
-    const resId = $('#file-resolution') ? $('#file-resolution').value : '';
+  function resolutionToDpi(resId) {
     const m = String(resId || '').match(/(\d+)\s*[xX×]\s*(\d+)/);
     if (m) {
       const hi = Math.max(parseInt(m[1], 10), parseInt(m[2], 10));
-      if (hi >= 1200) return '600';
-      if (hi >= 300) return '300';
-      return '150';
+      if (hi >= 1200) return 600;
+      if (hi >= 300) return 300;
+      return 150;
     }
-    return '300';
+    return 300;
+  }
+
+  function pickPreferredResolution(caps, preferredRes = '') {
+    const list = (caps && Array.isArray(caps.resolutions) && caps.resolutions.length > 0)
+      ? caps.resolutions
+      : getDefaultCapsFallback().resolutions;
+    const target = String(preferredRes || '').trim();
+    if (target) {
+      const hit = list.find((r) => r.id === target);
+      if (hit) return hit.id;
+    }
+    return (caps && caps.default_resolution) || list[0].id;
+  }
+
+  function getSelectedEffectiveDpi() {
+    const resId = $('#file-resolution') ? $('#file-resolution').value : '';
+    return String(resolutionToDpi(resId));
   }
 
   function isFileGrayscaleSelected() {
@@ -963,7 +984,7 @@
       if (!resetToDefault && prevRes && caps.resolutions.some((r) => r.id === prevRes)) {
         resSel.value = prevRes;
       } else {
-        resSel.value = caps.default_resolution || caps.resolutions[0].id;
+        resSel.value = pickPreferredResolution(caps, state.defaultResolutionSetting);
       }
       state.fileResolution = resSel.value;
       syncEnhancedSelect(resSel);
@@ -975,7 +996,9 @@
       colorGroup.classList.toggle('hidden', !caps.supports_color);
       if (caps.supports_color) {
         if (resetToDefault) {
-          colorSel.value = caps.default_color || 'color';
+          colorSel.value = state.settingsLoaded
+            ? (state.defaultGrayscaleSetting ? 'gray' : 'color')
+            : (caps.default_color || 'color');
         }
         state.fileColorMode = colorSel.value;
       } else {
@@ -1033,7 +1056,7 @@
       if (!resetToDefault && prevRes && caps.resolutions.some((r) => r.id === prevRes)) {
         resSel.value = prevRes;
       } else {
-        resSel.value = caps.default_resolution || caps.resolutions[0].id;
+        resSel.value = pickPreferredResolution(caps, state.defaultResolutionSetting);
       }
       state.noteResolution = resSel.value;
       syncEnhancedSelect(resSel);
@@ -1064,6 +1087,36 @@
 
     refreshPickerViews();
     updateNotePaperAspect();
+  }
+
+  function syncSettingsPrinterCapabilities(resetToDefault = false) {
+    const printerSel = $('#set-default-printer');
+    const printerName = (printerSel && printerSel.value) || state.defaultPrinter;
+    const caps = getPrinterCaps(printerName);
+    state.lastSettingsPrinter = printerName;
+
+    const resSel = $('#set-default-resolution');
+    if (resSel) {
+      const prevRes = resSel.value;
+      resSel.innerHTML = caps.resolutions
+        .map((r) => `<option value="${escapeHtml(r.id)}">${escapeHtml(r.label)}</option>`)
+        .join('');
+      if (!resetToDefault && prevRes && caps.resolutions.some((r) => r.id === prevRes)) {
+        resSel.value = prevRes;
+      } else {
+        resSel.value = pickPreferredResolution(caps, state.defaultResolutionSetting);
+      }
+      syncEnhancedSelect(resSel);
+    }
+
+    const grayGroup = $('#set-default-grayscale-group');
+    const qualityRow = $('#settings-quality-row');
+    if (grayGroup) {
+      grayGroup.classList.toggle('hidden', !caps.supports_color);
+    }
+    if (qualityRow) {
+      qualityRow.classList.toggle('single-col', !caps.supports_color);
+    }
   }
 
   function updateNotePaperAspect() {
@@ -1156,6 +1209,9 @@
       scheduleNotePreview(true);
     }
   });
+  $('#set-default-printer').addEventListener('change', () => {
+    syncSettingsPrinterCapabilities(true);
+  });
   if ($('#file-color-mode')) {
     $('#file-color-mode').addEventListener('change', () => {
       state.fileColorMode = $('#file-color-mode').value;
@@ -1201,13 +1257,29 @@
     }
   }
 
-  function applySettings(s) {
+  function applySettings(s, forceSyncForms = false) {
+    const firstLoad = !state.settingsLoaded;
+    const prevRes = state.defaultResolutionSetting;
+    const prevGray = state.defaultGrayscaleSetting;
+    state.defaultResolutionSetting = (s.default_resolution || '').trim();
     state.defaultGrayscaleSetting = Boolean(s.default_grayscale);
-    $('#set-default-dpi').value = String(s.default_dpi || 300);
+    state.settingsLoaded = true;
+
     $('#set-default-grayscale').checked = Boolean(s.default_grayscale);
     $('#set-default-printer').value = s.default_printer || state.defaultPrinter;
-    syncEnhancedSelect($('#set-default-dpi'));
     syncEnhancedSelect($('#set-default-printer'));
+    syncSettingsPrinterCapabilities(true);
+
+    if (
+      firstLoad ||
+      forceSyncForms ||
+      prevRes !== state.defaultResolutionSetting ||
+      prevGray !== state.defaultGrayscaleSetting
+    ) {
+      syncFilePrinterCapabilities(true);
+      syncNotePrinterCapabilities(true);
+    }
+
     $('#set-watch-enabled').checked = Boolean(s.watch_folder_enabled);
     $('#set-watch-path').value = s.watch_folder_path || '';
     $('#set-public-url').value = s.public_url || '';
@@ -3208,9 +3280,11 @@
 
   $('#settings-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    const defRes = $('#set-default-resolution') ? $('#set-default-resolution').value : '';
     const payload = {
       default_printer: $('#set-default-printer').value,
-      default_dpi: parseInt($('#set-default-dpi').value, 10) || 300,
+      default_resolution: defRes,
+      default_dpi: resolutionToDpi(defRes),
       default_grayscale: $('#set-default-grayscale').checked,
       watch_folder_enabled: $('#set-watch-enabled').checked,
       watch_folder_path: $('#set-watch-path').value.trim(),

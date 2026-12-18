@@ -106,12 +106,26 @@ class JobManager:
         )
         media_label = m_item["label"] if m_item else ("普通纸" if m_low in ("plain", "standard", "auto", "") else eff_media)
 
-        eff_res = (resolution or caps.get("default_resolution") or "").strip()
+        res_list = caps.get("resolutions", [])
+        req_res = (resolution or "").strip()
+        if not req_res:
+            cfg_res = (load_config().get("default_resolution") or "").strip()
+            if cfg_res and any(
+                r["id"].lower() == cfg_res.lower() or r.get("cups_value", "").lower() == cfg_res.lower()
+                for r in res_list
+            ):
+                req_res = cfg_res
+        eff_res = (req_res or caps.get("default_resolution") or "").strip()
         r_low = eff_res.lower()
         r_item = next(
-            (r for r in caps.get("resolutions", []) if r["id"].lower() == r_low or r.get("cups_value", "").lower() == r_low),
+            (r for r in res_list if r["id"].lower() == r_low or r.get("cups_value", "").lower() == r_low),
             None,
         )
+        if r_item is None and res_list:
+            # 请求的精度不在当前打印机支持范围内时，自动回退为该打印机推荐默认精度
+            fallback_id = (caps.get("default_resolution") or res_list[0]["id"]).lower()
+            r_item = next((r for r in res_list if r["id"].lower() == fallback_id), res_list[0])
+            eff_res = r_item["id"]
         res_label = f"{r_item['dpi_x']}×{r_item['dpi_y']} DPI" if r_item else eff_res
         is_def_res = bool(r_item.get("is_default")) if r_item else True
 

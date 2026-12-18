@@ -92,6 +92,7 @@ class FolderWatcher:
                                 copies=1,
                                 grayscale=bool(cfg.get("default_grayscale", True)),
                                 dpi=int(cfg.get("default_dpi", 300)),
+                                resolution=str(cfg.get("default_resolution") or ""),
                                 source="watch_folder",
                             )
             except Exception:

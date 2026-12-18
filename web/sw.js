@@ -1,5 +1,5 @@
-const CACHE_NAME = 'forinprint-v46';
-const ASSETS = ['/', '/static/styles.css?v=46', '/static/app.js?v=46', '/static/icon.svg', '/manifest.json'];
+const CACHE_NAME = 'forinprint-v47';
+const ASSETS = ['/', '/static/styles.css?v=47', '/static/app.js?v=47', '/static/icon.svg', '/manifest.json'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS)).catch(() => {}));
