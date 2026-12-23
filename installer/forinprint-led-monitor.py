@@ -17,6 +17,8 @@ BASE_URL = "http://127.0.0.1:8899"
 POLL_SEC = 5.0
 FAST_POLL_SEC = 1.5
 ERROR_CONFIRM_COUNT = 2
+BOOT_NET_GRACE_SEC = 8.0
+BOOT_API_GRACE_SEC = 35.0
 
 STATE_LED_MAP = {
     "ready":    ("off", "on",  "off"),
@@ -121,14 +123,14 @@ def has_network_link():
 
 
 def detect_state():
-    # 0. 物理网线断开 / 无网络链路 -> 标记异常
+    # 0. 物理网线断开 / 无网络链路
     if not has_network_link():
-        return "error"
+        return "error_net"
 
     try:
         boot = fetch_json("/api/bootstrap")
     except Exception:
-        return "error"
+        return "error_api"
 
     jobs = boot.get("jobs") or []
     printers = (boot.get("printers") or {}).get("printers") or []
@@ -142,7 +144,7 @@ def detect_state():
     if tunnel.get("phase") == "error":
         return "error"
     if tunnel.get("starting") or (tunnel.get("enabled") and tunnel.get("phase") != "running"):
-        return "warn"
+        return "warn_tunnel"
     if not printers or not any(p.get("status_level") == "ready" for p in printers):
         return "warn"
     return "ready"
@@ -158,7 +160,7 @@ def apply_state(leds, st):
 
 def led_needs_reapply(leds, st):
     """检查非闪烁态下 LED 是否被系统其他启动脚本改写，若有漂移则自动纠正"""
-    if st == "printing":
+    if st is None or st == "printing":
         return False
     expected = STATE_LED_MAP.get(st, ("on", "off", "off"))
     for color, mode in zip(("red", "green", "blue"), expected):
@@ -176,6 +178,7 @@ def led_needs_reapply(leds, st):
 
 def main():
     leds = find_leds()
+    started_at = time.monotonic()
     last_state = None
     ever_connected = False
     error_streak = 0
@@ -186,26 +189,41 @@ def main():
     while True:
         now = time.monotonic()
         if now >= next_poll:
+            elapsed = now - started_at
             raw_st = detect_state()
-            if raw_st == "error":
+            is_err = raw_st in ("error", "error_net", "error_api")
+
+            if is_err:
                 error_streak += 1
-                # 已正常运行后再遇到偶发单次超时/闪断时，连续确认 2 次才切红灯，避免绿->红->绿误闪
-                if ever_connected and last_state is not None and error_streak < ERROR_CONFIRM_COUNT:
+                # 开机冷启动宽限：内核通常已点亮绿灯，等待 8899 服务/网卡完成初始化前暂不切红灯，消除红->绿->红->绿闪跳
+                if not ever_connected:
+                    grace = BOOT_NET_GRACE_SEC if raw_st == "error_net" else BOOT_API_GRACE_SEC
+                    st = None if elapsed < grace else "error"
+                elif last_state is not None and error_streak < ERROR_CONFIRM_COUNT:
+                    # 已正常运行后偶发单次超时/闪断，连续确认 2 次才切红灯
                     st = last_state
                 else:
                     st = "error"
             else:
                 error_streak = 0
-                ever_connected = True
-                st = raw_st
+                if raw_st == "warn_tunnel":
+                    # 开机刚启动时隧道重连需要几秒，在冷启动宽限期内暂不闪黄灯，超时未连上再切黄灯
+                    if not ever_connected and elapsed < BOOT_API_GRACE_SEC:
+                        st = None
+                    else:
+                        ever_connected = True
+                        st = "warn"
+                else:
+                    ever_connected = True
+                    st = raw_st
 
-            if st != last_state or led_needs_reapply(leds, st):
+            if st is not None and (st != last_state or led_needs_reapply(leds, st)):
                 sw_blink = apply_state(leds, st)
                 last_state = st
                 blink_on = True
 
             # 启动等待阶段、打印中或正在二次确认异常时缩短轮询间隔，加快状态收敛
-            fast = (not ever_connected) or (st == "printing") or (raw_st == "error" and error_streak < ERROR_CONFIRM_COUNT)
+            fast = (not ever_connected) or (st == "printing") or (is_err and error_streak < ERROR_CONFIRM_COUNT)
             next_poll = now + (FAST_POLL_SEC if fast else POLL_SEC)
 
         if sw_blink and leds["blue"] is not None:
