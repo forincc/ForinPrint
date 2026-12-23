@@ -8,6 +8,7 @@ set -euo pipefail
 #   3. 系统预编译 Pillow / poppler-utils / 中文字体 + Python 轻量虚拟环境 (零编译)
 #   4. Cloudflare 公网穿透组件 (自动匹配 armhf / arm64 / amd64)
 #   5. ForinPrint systemd 开机自启 + 玩客云前面板 4 态智能状态灯 (绿常亮/蓝闪/黄/红)
+#   6. 低频 GitHub 自动更新 (开机 2 分钟后 + 每天早 7 点，空闲时才更新并支持失败回滚)
 #
 # 用法：
 #   sudo bash installer/install_armbian.sh
@@ -36,7 +37,7 @@ echo "  CPU 架构: ${ARCH}"
 echo "============================================================"
 
 # ==================== 1. 时区与国内 NTP 自动校时 ====================
-echo "[1/7] 配置北京时间与国内 NTP 开机自动校时..."
+echo "[1/8] 配置北京时间与国内 NTP 开机自动校时..."
 if command -v timedatectl >/dev/null 2>&1; then
   timedatectl set-timezone Asia/Shanghai 2>/dev/null || true
   mkdir -p /etc/systemd/timesyncd.conf.d
@@ -51,7 +52,7 @@ EOF
 fi
 
 # ==================== 2. 系统组件、CUPS 与打印机驱动 ====================
-echo "[2/7] 安装基础组件、CUPS 服务、foo2zjs 驱动与中文字体..."
+echo "[2/8] 安装基础组件、CUPS 服务、foo2zjs 驱动与中文字体..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
 PKGS=(
@@ -81,7 +82,7 @@ if command -v cupsctl >/dev/null 2>&1; then
 fi
 
 # ==================== 3. HP LaserJet 1020 固件与自动下发配置 ====================
-echo "[3/7] 检查 HP LaserJet 1020 固件并配置开机/热插拔自动下发..."
+echo "[3/8] 检查 HP LaserJet 1020 固件并配置开机/热插拔自动下发..."
 FW_DIR="/usr/share/foo2zjs/firmware"
 FW_FILE="${FW_DIR}/sihp1020.dl"
 mkdir -p "${FW_DIR}"
@@ -158,7 +159,7 @@ systemctl enable hp1020-fw.service
 /usr/local/bin/hp1020-load-fw.sh >/dev/null 2>&1 || true
 
 # ==================== 4. Python 虚拟环境与轻量依赖 ====================
-echo "[4/7] 创建 Python 虚拟环境并安装轻量依赖（复用系统预编译 Pillow，免编译）..."
+echo "[4/8] 创建 Python 虚拟环境并安装轻量依赖（复用系统预编译 Pillow，免编译）..."
 cd "${APP_DIR}"
 if [ ! -d ".venv" ]; then
   python3 -m venv --system-site-packages .venv
@@ -171,7 +172,7 @@ if ! .venv/bin/pip install --no-cache-dir --prefer-binary -i "${PIP_MIRROR}" -r 
 fi
 
 # ==================== 5. Cloudflare 公网穿透组件 ====================
-echo "[5/7] 准备 Cloudflare 公网穿透组件 (cloudflared)..."
+echo "[5/8] 准备 Cloudflare 公网穿透组件 (cloudflared)..."
 NEED_CF=1
 if command -v cloudflared >/dev/null 2>&1; then
   if cloudflared --version >/dev/null 2>&1; then
@@ -205,7 +206,7 @@ if [ "${NEED_CF}" -eq 1 ]; then
 fi
 
 # ==================== 6. ForinPrint 主服务开机自启 ====================
-echo "[6/7] 配置 ForinPrint systemd 开机自启服务..."
+echo "[6/8] 配置 ForinPrint systemd 开机自启服务..."
 cat > /etc/systemd/system/forinprint.service <<EOF
 [Unit]
 Description=ForinPrint Cross-Platform Remote Print Server
@@ -231,191 +232,23 @@ systemctl enable forinprint.service
 systemctl restart forinprint.service
 
 # ==================== 7. 玩客云前面板 4 态智能状态灯 ====================
-echo "[7/7] 配置玩客云前面板 4 态智能状态灯 (绿常亮=就绪 / 蓝闪=打印中 / 黄=需注意 / 红=异常)..."
+echo "[7/8] 配置玩客云前面板 4 态智能状态灯 (绿常亮=就绪 / 蓝闪=打印中 / 黄=需注意 / 红=异常)..."
 if ls /sys/class/leds/ 2>/dev/null | grep -qiE "red|green|blue"; then
   systemctl disable --now onecloud-led-green.service 2>/dev/null || true
 
-  cat > /usr/local/bin/forinprint-led-monitor.py <<'EOF'
-#!/usr/bin/env python3
-import json
-import time
-import urllib.request
-from pathlib import Path
-
-BASE_URL = "http://127.0.0.1:8899"
-POLL_SEC = 5.0
-
-
-def find_leds():
-    leds = {"red": None, "green": None, "blue": None}
-    root = Path("/sys/class/leds")
-    if not root.is_dir():
-        return leds
-    for p in sorted(root.iterdir()):
-        if not p.is_dir():
-            continue
-        low = p.name.lower()
-        for color in ("red", "green", "blue"):
-            if color in low and leds[color] is None:
-                leds[color] = p
-    return leds
-
-
-def get_max_b(path):
-    try:
-        return (path / "max_brightness").read_text().strip() or "1"
-    except OSError:
-        return "1"
-
-
-def set_led(path, mode):
-    if path is None:
-        return False
-    trig = path / "trigger"
-    bright = path / "brightness"
-    max_b = get_max_b(path)
-    try:
-        if mode == "blink":
-            triggers = trig.read_text() if trig.exists() else ""
-            if "timer" in triggers:
-                trig.write_text("timer")
-                d_on = path / "delay_on"
-                d_off = path / "delay_off"
-                if d_on.exists():
-                    d_on.write_text("350")
-                if d_off.exists():
-                    d_off.write_text("350")
-                return True
-            trig.write_text("none")
-            bright.write_text(max_b)
-            return False
-        elif mode == "on":
-            trig.write_text("none")
-            bright.write_text(max_b)
-        else:
-            trig.write_text("none")
-            bright.write_text("0")
-    except OSError:
-        pass
-    return False
-
-
-def fetch_json(endpoint):
-    req = urllib.request.Request(f"{BASE_URL}{endpoint}", headers={"Host": "127.0.0.1:8899"})
-    with urllib.request.urlopen(req, timeout=2.5) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-
-def has_network_link():
-    """仅检测真实物理网卡（eth*/en*/wlan*/wl*）的链路 carrier 状态，过滤虚拟隧道接口"""
-    net_root = Path("/sys/class/net")
-    if not net_root.is_dir():
-        return True
-    checked_any = False
-    for iface in net_root.iterdir():
-        name = iface.name
-        if not name.startswith(("eth", "en", "wlan", "wl")):
-            continue
-        carrier_file = iface / "carrier"
-        oper_file = iface / "operstate"
-        checked_any = True
-        try:
-            if carrier_file.exists():
-                if carrier_file.read_text().strip() == "1":
-                    return True
-                continue
-            if oper_file.exists() and oper_file.read_text().strip() == "up":
-                return True
-        except OSError:
-            continue
-    return not checked_any
-
-
-def detect_state():
-    # 0. 物理网线断开 / 无网络链路 -> 立即红灯
-    if not has_network_link():
-        return "error"
-
-    try:
-        boot = fetch_json("/api/bootstrap")
-    except Exception:
-        return "error"
-
-    jobs = boot.get("jobs") or []
-    printers = (boot.get("printers") or {}).get("printers") or []
-    host = boot.get("host_status") or {}
-    tunnel = host.get("tunnel") or {}
-
-    if any(j.get("status") in ("queued", "printing") for j in jobs):
-        return "printing"
-    if any(p.get("status_level") == "busy" for p in printers):
-        return "printing"
-    if tunnel.get("phase") == "error":
-        return "error"
-    if tunnel.get("starting") or (tunnel.get("enabled") and tunnel.get("phase") != "running"):
-        return "warn"
-    if not printers or not any(p.get("status_level") == "ready" for p in printers):
-        return "warn"
-    return "ready"
-
-
-def apply_state(leds, st):
-    mapping = {
-        "ready":    ("off", "on",  "off"),
-        "printing": ("off", "off", "blink"),
-        "warn":     ("on",  "on",  "off"),
-        "error":    ("on",  "off", "off"),
-    }
-    r, g, b = mapping.get(st, ("on", "off", "off"))
-    set_led(leds["red"], r)
-    set_led(leds["green"], g)
-    hw_blink = set_led(leds["blue"], b)
-    return st == "printing" and not hw_blink
-
-
-def main():
-    leds = find_leds()
-    last_state = None
-    sw_blink = False
-    blink_on = True
-    next_poll = 0.0
-
-    while True:
-        now = time.monotonic()
-        if now >= next_poll:
-            st = detect_state()
-            if st != last_state:
-                sw_blink = apply_state(leds, st)
-                last_state = st
-                blink_on = True
-            next_poll = now + (1.5 if st == "printing" else POLL_SEC)
-
-        if sw_blink and leds["blue"] is not None:
-            blink_on = not blink_on
-            try:
-                (leds["blue"] / "brightness").write_text(get_max_b(leds["blue"]) if blink_on else "0")
-            except OSError:
-                pass
-            time.sleep(0.35)
-        else:
-            time.sleep(0.5)
-
-
-if __name__ == "__main__":
-    main()
-EOF
+  cp -f "${APP_DIR}/installer/forinprint-led-monitor.py" /usr/local/bin/forinprint-led-monitor.py
   chmod +x /usr/local/bin/forinprint-led-monitor.py
 
   cat > /etc/systemd/system/forinprint-led.service <<'EOF'
 [Unit]
 Description=ForinPrint Status LED Monitor for OneCloud
-After=forinprint.service
+After=local-fs.target
 
 [Service]
 Type=simple
 ExecStart=/usr/bin/python3 /usr/local/bin/forinprint-led-monitor.py
 Restart=always
-RestartSec=5
+RestartSec=3
 
 [Install]
 WantedBy=multi-user.target
@@ -428,6 +261,41 @@ EOF
 else
   echo "  -> 未检测到 RGB 前面板 LED，跳过状态灯配置"
 fi
+
+# ==================== 8. GitHub 低频自动更新（开机 2 分钟后 + 每天早 7 点） ====================
+echo "[8/8] 配置 GitHub 低频自动检查更新（开机 2 分钟后 + 每天 07:00，打印中自动跳过）..."
+chmod +x "${APP_DIR}/installer/auto_update.sh"
+
+cat > /etc/systemd/system/forinprint-update.service <<EOF
+[Unit]
+Description=ForinPrint Auto Update from GitHub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=FORINPRINT_APP_DIR=${APP_DIR}
+ExecStart=/bin/bash ${APP_DIR}/installer/auto_update.sh
+EOF
+
+cat > /etc/systemd/system/forinprint-update.timer <<'EOF'
+[Unit]
+Description=ForinPrint Low-Frequency Auto Update Timer (Boot + Daily 07:00)
+
+[Timer]
+OnBootSec=2min
+OnCalendar=*-*-* 07:00:00
+RandomizedDelaySec=15min
+Persistent=false
+Unit=forinprint-update.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now forinprint-update.timer
+echo "  -> 已开启低频自动更新（随时可用 systemctl disable --now forinprint-update.timer 关闭）"
 
 # ==================== 汇总输出 ====================
 sleep 2
@@ -442,8 +310,10 @@ echo "  打印与管理地址: http://${LAN_IP}:8899"
 echo "  CUPS 驱动管理 : https://${LAN_IP}:631"
 echo "------------------------------------------------------------"
 echo "  提示灯说明: 绿常亮=就绪 | 蓝闪烁=打印中 | 黄=脱机/重连 | 红=异常"
+echo "  自动更新  : 开机 2 分钟后 & 每天 07:00 自动检查（打印中跳过）"
 echo "  查看主服务: systemctl status forinprint"
 echo "  查看状态灯: systemctl status forinprint-led"
+echo "  查看更新  : systemctl list-timers forinprint-update.timer"
 echo "============================================================"
 echo ""
 echo "当前 CUPS 检测到的打印机："

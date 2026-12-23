@@ -61,6 +61,8 @@ bash /opt/ForinPrint/installer/install_armbian.sh
 | **黄灯** | 常亮 | 打印机脱机/断电，或公网穿透正在重连 |
 | **红灯** | 常亮 | 网线断开/无网络连接，或打印主服务异常 |
 
+8. **低频自动更新**（`forinprint-update.timer`）：开机 2 分钟后检查一次 + 每天早 07:00（随机错峰 15 分钟）定时检查一次；若正在打印会自动跳过，无新提交不重启，语法检查或重启异常时自动回滚旧版本。
+
 ### 3. 访问与开启公网穿透
 - 安装完成后，在同局域网浏览器打开 **`http://<设备IP>:8899`** 即可使用。
 - 如需外网远程打印，在局域网页面点击 **「扫码与设置」**：
@@ -82,8 +84,15 @@ bash /opt/ForinPrint/installer/install_armbian.sh
 # 一行拉取最新代码并重启服务（不重装依赖，几秒完成）
 cd /opt/ForinPrint && (git pull https://gh-proxy.com/https://github.com/oyzwen/ForinPrint.git main || git pull https://ghfast.top/https://github.com/oyzwen/ForinPrint.git main || git pull https://github.com/oyzwen/ForinPrint.git main) && systemctl restart forinprint
 
-# 查看主服务与状态灯运行状态
+# 立即手动触发一次自动更新检查（等同定时任务，支持镜像回退与异常回滚）
+systemctl start forinprint-update.service && journalctl -u forinprint-update -n 20 --no-pager
+
+# 查看主服务、状态灯与自动更新定时器状态
 systemctl status forinprint forinprint-led
+systemctl list-timers forinprint-update.timer
+
+# 如需临时关闭自动更新
+systemctl disable --now forinprint-update.timer
 
 # 查看实时运行日志
 journalctl -u forinprint -f
@@ -128,6 +137,8 @@ ForinPrint/
 │   └── print_cli.py          # 零依赖跨平台命令行打印客户端（macOS / Linux / Windows）
 ├── installer/
 │   ├── install_armbian.sh    # Armbian / 玩客云一键全自动部署脚本
+│   ├── auto_update.sh        # Linux / Armbian 低频自动更新与异常回滚脚本
+│   ├── forinprint-led-monitor.py  # 玩客云 4 态智能状态灯守护程序
 │   ├── build_windows.bat     # Windows 绿色便携版一键构建脚本
 │   └── make_icon.py          # 应用图标生成脚本
 ├── ForinPrint.spec           # PyInstaller 无黑框打包配置
