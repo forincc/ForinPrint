@@ -32,14 +32,14 @@
 ```bash
 # 方式 A：国内网络推荐（自动拉取并运行一键安装脚本）
 apt-get update && apt-get install -y git && \
-git clone https://gh-proxy.com/https://github.com/oyzwen/ForinPrint.git /opt/ForinPrint && \
+git clone https://gh-proxy.com/https://github.com/forincc/ForinPrint.git /opt/ForinPrint && \
 bash /opt/ForinPrint/installer/install_armbian.sh
 ```
 
 ```bash
 # 方式 B：直连 GitHub
 apt-get update && apt-get install -y git && \
-git clone https://github.com/oyzwen/ForinPrint.git /opt/ForinPrint && \
+git clone https://github.com/forincc/ForinPrint.git /opt/ForinPrint && \
 bash /opt/ForinPrint/installer/install_armbian.sh
 ```
 
@@ -82,7 +82,7 @@ bash /opt/ForinPrint/installer/install_armbian.sh
 ### 5. Linux 日常更新与常用运维命令
 ```bash
 # 一行拉取最新代码并重启服务（不重装依赖，几秒完成）
-cd /opt/ForinPrint && (git pull https://gh-proxy.com/https://github.com/oyzwen/ForinPrint.git main || git pull https://ghfast.top/https://github.com/oyzwen/ForinPrint.git main || git pull https://github.com/oyzwen/ForinPrint.git main) && systemctl restart forinprint
+cd /opt/ForinPrint && (git pull https://gh-proxy.com/https://github.com/forincc/ForinPrint.git main || git pull https://ghfast.top/https://github.com/forincc/ForinPrint.git main || git pull https://github.com/forincc/ForinPrint.git main) && systemctl restart forinprint
 
 # 立即手动触发一次自动更新检查（等同定时任务，支持镜像回退与异常回滚）
 systemctl start forinprint-update.service && journalctl -u forinprint-update -n 20 --no-pager

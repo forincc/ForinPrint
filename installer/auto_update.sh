@@ -12,7 +12,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DIR="${FORINPRINT_APP_DIR:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 BRANCH="${FORINPRINT_BRANCH:-main}"
-REPO_URL="https://github.com/oyzwen/ForinPrint.git"
+REPO_URL="https://github.com/forincc/ForinPrint.git"
 MIRRORS=(
   "https://gh-proxy.com/${REPO_URL}"
   "https://ghfast.top/${REPO_URL}"
