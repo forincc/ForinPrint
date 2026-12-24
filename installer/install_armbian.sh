@@ -232,17 +232,26 @@ systemctl enable forinprint.service
 systemctl restart forinprint.service
 
 # ==================== 7. 玩客云前面板 4 态智能状态灯 ====================
-echo "[7/8] 配置玩客云前面板 4 态智能状态灯 (绿常亮=就绪 / 蓝闪=打印中 / 黄=需注意 / 红=异常)..."
+echo "[7/8] 配置玩客云前面板 4 态智能状态灯 (默认红=待联网 / 黄=已联网缺打印机 / 绿=全部就绪 / 蓝闪=打印中)..."
 if ls /sys/class/leds/ 2>/dev/null | grep -qiE "red|green|blue"; then
   systemctl disable --now onecloud-led-green.service 2>/dev/null || true
+  systemctl disable --now armbian-led-state.service 2>/dev/null || true
 
   cp -f "${APP_DIR}/installer/forinprint-led-monitor.py" /usr/local/bin/forinprint-led-monitor.py
   chmod +x /usr/local/bin/forinprint-led-monitor.py
 
+  # 内核刚注册 LED 设备节点瞬间立即锁定默认红灯，消除开机中段 Armbian 默认亮绿/黄再回红的闪烁
+  cat > /etc/udev/rules.d/10-forinprint-led.rules <<'EOF'
+ACTION=="add", SUBSYSTEM=="leds", KERNEL=="*green*", ATTR{trigger}="none", ATTR{brightness}="0"
+ACTION=="add", SUBSYSTEM=="leds", KERNEL=="*blue*", ATTR{trigger}="none", ATTR{brightness}="0"
+ACTION=="add", SUBSYSTEM=="leds", KERNEL=="*red*", ATTR{trigger}="none", ATTR{brightness}="1"
+EOF
+  udevadm control --reload-rules 2>/dev/null || true
+
   cat > /etc/systemd/system/forinprint-led.service <<'EOF'
 [Unit]
 Description=ForinPrint Status LED Monitor for OneCloud
-After=local-fs.target
+After=local-fs.target systemd-udevd.service
 
 [Service]
 Type=simple
@@ -255,7 +264,7 @@ WantedBy=multi-user.target
 EOF
 
   systemctl daemon-reload
-  systemctl enable forinprint-led.service
+  systemctl reenable forinprint-led.service 2>/dev/null || systemctl enable forinprint-led.service
   systemctl restart forinprint-led.service
   echo "  -> 玩客云智能状态灯服务已启动"
 else
@@ -309,7 +318,7 @@ echo "  当前时间: $(date '+%Y-%m-%d %H:%M:%S (%Z)')"
 echo "  打印与管理地址: http://${LAN_IP}:8899"
 echo "  CUPS 驱动管理 : https://${LAN_IP}:631"
 echo "------------------------------------------------------------"
-echo "  提示灯说明: 绿常亮=就绪 | 蓝闪烁=打印中 | 黄=脱机/重连 | 红=异常"
+echo "  提示灯说明: 红=待联网/异常 | 黄=已联网缺打印机 | 绿=全部就绪 | 蓝闪=打印中"
 echo "  自动更新  : 开机 2 分钟后 & 每天 07:00 自动检查（打印中跳过）"
 echo "  查看主服务: systemctl status forinprint"
 echo "  查看状态灯: systemctl status forinprint-led"

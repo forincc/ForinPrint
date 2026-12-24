@@ -117,10 +117,36 @@ if [ -f "${LED_SRC}" ] && [ -f "${LED_DST}" ]; then
     LED_CHANGED=1
   fi
 fi
-if [ -f "${LED_SVC}" ] && grep -q "^After=forinprint\.service" "${LED_SVC}"; then
-  sed -i 's/^After=forinprint\.service/After=local-fs.target/' "${LED_SVC}"
+if [ -f "${LED_SVC}" ] && ! grep -q "^After=local-fs\.target systemd-udevd\.service" "${LED_SVC}"; then
+  cat > "${LED_SVC}" <<'EOF'
+[Unit]
+Description=ForinPrint Status LED Monitor for OneCloud
+After=local-fs.target systemd-udevd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/forinprint-led-monitor.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
   systemctl daemon-reload 2>/dev/null || true
+  systemctl reenable forinprint-led.service 2>/dev/null || true
   LED_CHANGED=1
+fi
+if [ -f "${LED_SVC}" ] && systemctl is-enabled armbian-led-state.service >/dev/null 2>&1; then
+  systemctl disable --now armbian-led-state.service 2>/dev/null || true
+  LED_CHANGED=1
+fi
+if [ -f "${LED_SVC}" ] && [ ! -f /etc/udev/rules.d/10-forinprint-led.rules ]; then
+  cat > /etc/udev/rules.d/10-forinprint-led.rules <<'EOF'
+ACTION=="add", SUBSYSTEM=="leds", KERNEL=="*green*", ATTR{trigger}="none", ATTR{brightness}="0"
+ACTION=="add", SUBSYSTEM=="leds", KERNEL=="*blue*", ATTR{trigger}="none", ATTR{brightness}="0"
+ACTION=="add", SUBSYSTEM=="leds", KERNEL=="*red*", ATTR{trigger}="none", ATTR{brightness}="1"
+EOF
+  udevadm control --reload-rules 2>/dev/null || true
 fi
 if [ "${LED_CHANGED}" -eq 1 ]; then
   systemctl restart forinprint-led.service 2>/dev/null || true
